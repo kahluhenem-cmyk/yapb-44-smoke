@@ -1,0 +1,81 @@
+name: build
+
+on:
+  push:
+    branches: [jasonmode, main, master]
+    paths-ignore:
+      - '**.md'
+  workflow_dispatch:
+
+jobs:
+  bot-build:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/yapb/builder:latest
+      options: --hostname github-actions
+
+    strategy:
+      matrix:
+        arch: ['linux-x86', 'linux-x86-gcc', 'linux-aarch64']
+      fail-fast: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: true
+
+      - name: Normalize source directory
+        shell: bash
+        run: |
+          if [ ! -f meson.build ]; then
+            MESON_FILE=$(find . -maxdepth 2 -name meson.build | head -1)
+            if [ -n "$MESON_FILE" ]; then
+              SUBDIR=$(dirname "$MESON_FILE")
+              rm -rf "$SUBDIR/.github"
+              cp -a "$SUBDIR/." .
+            fi
+          fi
+
+      - name: Ensure submodules are populated
+        shell: bash
+        run: |
+          if [ -z "$(ls -A ext/crlib 2>/dev/null)" ]; then
+            rm -rf ext/crlib
+            git clone --depth 1 https://github.com/yapb/crlib.git ext/crlib
+          fi
+          if [ -z "$(ls -A ext/linkage 2>/dev/null)" ]; then
+            rm -rf ext/linkage
+            git clone --depth 1 https://github.com/yapb/linkage.git ext/linkage
+          fi
+
+      - name: Fix crlib deque for newer compilers
+        shell: bash
+        run: |
+          if [ -f ext/crlib/crlib/deque.h ]; then
+            sed -i -E 's/index_\.first[[:space:]]*\(rhs\.index_\.first\);/index_.first = rhs.index_.first;/g; s/index_\.second[[:space:]]*\(rhs\.index_\.second\);/index_.second = rhs.index_.second;/g' ext/crlib/crlib/deque.h
+          fi
+
+      - name: Configure meson
+        shell: bash
+        run: |
+          if [[ ${{matrix.arch}} == linux-x86 ]]; then
+            CXX=clang CXX_LD=lld meson setup ${{matrix.arch}} -Dwerror=false
+          elif [[ ${{matrix.arch}} == linux-x86-gcc ]]; then
+            CXX=gcc meson setup ${{matrix.arch}} -Dwerror=false
+          else
+            meson setup ${{matrix.arch}} --cross-file ${{matrix.arch}} -Dwerror=false
+          fi
+
+      - name: Build sources
+        shell: bash
+        run: |
+          meson compile -C ${{matrix.arch}}
+          echo "artifact=${{matrix.arch}}/$(ls ${{matrix.arch}}/ | egrep '^yapb\.(so|dylib|dll)$' | head -1)" >> $GITHUB_ENV
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{matrix.arch}}
+          path: ${{env.artifact}}
