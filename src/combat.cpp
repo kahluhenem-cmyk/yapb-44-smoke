@@ -381,10 +381,10 @@ bool Bot::lookupEnemies () {
          m_targetEntity = nullptr; // stop following when we see an enemy...
 
          if (hasWhoseYourDaddy ()) {
-            m_enemySurpriseTime = m_actualReactionTime * 0.5f;
+            m_enemySurpriseTime = game.time () + m_actualReactionTime * 0.5f;
          }
          else {
-            m_enemySurpriseTime = m_actualReactionTime;
+            m_enemySurpriseTime = game.time () + m_actualReactionTime;
          }
 
          // zero out reaction time
@@ -493,14 +493,12 @@ bool Bot::lookupEnemies () {
 }
 
 Vector Bot::getBodyOffsetError (float distance) {
-   if (game.isNullEntity (m_enemy) || distance < kDoubleSprayDistance) {
+   if (game.isNullEntity (m_enemy) || usesKnife ()) {
       return nullptr;
    }
 
    if (m_aimErrorTime < game.time ()) {
-      const float hitError = distance / (cr::clamp (static_cast <float> (m_difficulty), 1.0f, 4.0f) * 1280.0f);
-      const auto &maxs = m_enemy->v.maxs, &mins = m_enemy->v.mins;
-
+      const float hitError = distance / (cr::max (0.5f + static_cast <float> (m_difficulty), 0.5f) * 1280.0f);
       m_aimLastError = Vector (rg.get (mins.x * hitError, maxs.x * hitError), rg.get (mins.y * hitError, maxs.y * hitError), rg.get (mins.z * hitError * 0.5f, maxs.z * hitError * 0.5f));
 
       const auto &aimError = conf.getDifficultyTweaks (m_difficulty) ->aimError;
@@ -571,7 +569,7 @@ Vector Bot::getEnemyBodyOffset () {
    }
    auto idealSpot = m_enemyOrigin;
 
-   if (m_difficulty < Difficulty::Expert && isEnemyInSight (idealSpot)) {
+   if (m_difficulty > Difficulty::Noob && m_difficulty < Difficulty::Expert && isEnemyInSight (idealSpot)) {
       spot = idealSpot + ((spot - idealSpot) * 0.01f); // gradually adjust the aiming direction
    }
    spot += compensation;
