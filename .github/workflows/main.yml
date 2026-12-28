@@ -47,7 +47,17 @@ jobs:
           fi
           if [ -z "$(ls -A ext/linkage 2>/dev/null)" ]; then
             rm -rf ext/linkage
-            git clone --depth 1 https://github.com/yapb/linkage.git ext/linkage
+            git clone https://github.com/yapb/linkage.git ext/linkage
+            COMPAT_COMMIT=""
+            for h in $(git -C ext/linkage log --format="%H"); do
+              if git -C ext/linkage cat-file -e "$h:linkage/goldsrc.h" 2>/dev/null && ! git -C ext/linkage grep -q "ystl" "$h"; then
+                COMPAT_COMMIT="$h"
+                break
+              fi
+            done
+            if [ -n "$COMPAT_COMMIT" ]; then
+              git -C ext/linkage checkout "$COMPAT_COMMIT"
+            fi
           fi
 
       - name: Fix crlib deque for newer compilers
