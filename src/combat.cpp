@@ -499,6 +499,8 @@ Vector Bot::getBodyOffsetError (float distance) {
 
    if (m_aimErrorTime < game.time ()) {
       const float hitError = distance / (cr::max (0.5f + static_cast <float> (m_difficulty), 0.5f) * 1280.0f);
+      const auto &maxs = m_enemy->v.maxs, &mins = m_enemy->v.mins;
+
       m_aimLastError = Vector (rg.get (mins.x * hitError, maxs.x * hitError), rg.get (mins.y * hitError, maxs.y * hitError), rg.get (mins.z * hitError * 0.5f, maxs.z * hitError * 0.5f));
 
       const auto &aimError = conf.getDifficultyTweaks (m_difficulty) ->aimError;
@@ -508,7 +510,6 @@ Vector Bot::getBodyOffsetError (float distance) {
    }
    return m_aimLastError;
 }
-
 Vector Bot::getEnemyBodyOffset () {
    // the purpose of this function, is to make bot aiming not so ideal. it's mutate m_enemyOrigin enemy vector
    // returned from visibility check function.
