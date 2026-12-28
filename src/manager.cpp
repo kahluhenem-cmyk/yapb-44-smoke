@@ -2005,7 +2005,7 @@ void BotManager::trackSmokeDetonation (edict_t *ent, const Vector &pos) {
          return;
       }
    }
-   m_smokeDetonations.push ({ ent, pos });
+   m_smokeDetonations.push (SmokeDetonation { ent, pos });
 }
 
 bool BotManager::getSmokeDetonationOrigin (const edict_t *ent, Vector &origin) const {
