@@ -41,22 +41,45 @@ jobs:
       - name: Ensure submodules are populated
         shell: bash
         run: |
+          CRLIB_SHA=""
+          LINKAGE_SHA=""
+          TAG_REF=$(git ls-remote --tags https://github.com/yapb/yapb.git "*4.4.*" 2>/dev/null | grep -v '\^{}' | sort -V | tail -1 | awk '{print $2}' | sed 's|refs/tags/||' || true)
+          if [ -n "$TAG_REF" ]; then
+            git clone --depth 1 --branch "$TAG_REF" --no-checkout https://github.com/yapb/yapb.git /tmp/yapb-ref || true
+            CRLIB_SHA=$(git -C /tmp/yapb-ref ls-tree HEAD ext/crlib 2>/dev/null | awk '{print $3}' || true)
+            LINKAGE_SHA=$(git -C /tmp/yapb-ref ls-tree HEAD ext/linkage 2>/dev/null | awk '{print $3}' || true)
+            rm -rf /tmp/yapb-ref
+          fi
+
           if [ -z "$(ls -A ext/crlib 2>/dev/null)" ]; then
             rm -rf ext/crlib
-            git clone --depth 1 https://github.com/yapb/crlib.git ext/crlib
+            git clone https://github.com/yapb/crlib.git ext/crlib
+            if [ -n "$CRLIB_SHA" ] && git -C ext/crlib cat-file -e "${CRLIB_SHA}^{commit}" 2>/dev/null; then
+              git -C ext/crlib checkout "$CRLIB_SHA"
+            else
+              for h in $(git -C ext/crlib log --format="%H"); do
+                if git -C ext/crlib grep -q "UncompressFailure" "$h" 2>/dev/null \
+                   && git -C ext/crlib grep -q "int_ (" "$h" 2>/dev/null \
+                   && git -C ext/crlib grep -q "float_ (" "$h" 2>/dev/null; then
+                  git -C ext/crlib checkout "$h"
+                  break
+                fi
+              done
+            fi
           fi
+
           if [ -z "$(ls -A ext/linkage 2>/dev/null)" ]; then
             rm -rf ext/linkage
             git clone https://github.com/yapb/linkage.git ext/linkage
-            COMPAT_COMMIT=""
-            for h in $(git -C ext/linkage log --format="%H"); do
-              if git -C ext/linkage cat-file -e "$h:linkage/goldsrc.h" 2>/dev/null && ! git -C ext/linkage grep -q "ystl" "$h"; then
-                COMPAT_COMMIT="$h"
-                break
-              fi
-            done
-            if [ -n "$COMPAT_COMMIT" ]; then
-              git -C ext/linkage checkout "$COMPAT_COMMIT"
+            if [ -n "$LINKAGE_SHA" ] && git -C ext/linkage cat-file -e "${LINKAGE_SHA}^{commit}" 2>/dev/null; then
+              git -C ext/linkage checkout "$LINKAGE_SHA"
+            else
+              for h in $(git -C ext/linkage log --format="%H"); do
+                if git -C ext/linkage cat-file -e "$h:linkage/goldsrc.h" 2>/dev/null && ! git -C ext/linkage grep -q "ystl" "$h"; then
+                  git -C ext/linkage checkout "$h"
+                  break
+                fi
+              done
             fi
           fi
 
