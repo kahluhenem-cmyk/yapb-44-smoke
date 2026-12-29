@@ -45,7 +45,7 @@ void Bot::normal_ () {
    }
 
    // if bomb planted and it's a CT calculate new path to bomb point if he's not already heading for
-   if (!m_bombSearchOverridden && bots.isBombPlanted () && m_team == Team::CT && getTask ()->data != kInvalidNodeIndex && !(graph[getTask ()->data].flags & NodeFlag::Goal) && getCurrentTaskId () != Task::EscapeFromBomb) {
+   if (!m_bombSearchOverridden && bots.isBombPlanted () && m_team == Team::CT && getTask ()->data != kInvalidNodeIndex && !(graph[getTask ()->data].flags & NodeFlag::Goal) && getCurrentTaskId () != Task::EscapeFromBomb && !isOutOfBombTimer ()) {
       clearSearchNodes ();
       getTask ()->data = kInvalidNodeIndex;
    }
@@ -801,27 +801,37 @@ void Bot::plantBomb_ () {
 }
 
 void Bot::defuseBomb_ () {
-   const float fullDefuseTime = m_hasDefuser ? 7.0f : 12.0f;
+   const float fullDefuseTime = m_hasDefuser ? 6.0f : 11.0f;
    const float timeToBlowUp = getBombTimeleft ();
 
    float defuseRemainingTime = fullDefuseTime;
 
    if (m_hasProgressBar /*&& isOnFloor ()*/) {
-      defuseRemainingTime = fullDefuseTime - game.time ();
+      if (cr::fzero (getTask ()->time)) {
+         getTask ()->time = game.time ();
+      }
+      defuseRemainingTime = fullDefuseTime - (game.time () - getTask ()->time);
    }
 
    const Vector &bombPos = graph.getBombOrigin ();
    bool defuseError = false;
+   bool outOfTime = false;
 
    // exception: bomb has been defused
    if (bombPos.empty ()) {
-      // fix for stupid behavior of CT's when bot is defused
+      completeTask ();
+
+      m_entity = nullptr;
+      m_pickupItem = nullptr;
+      m_pickupType = Pickup::None;
+
+      // fix for stupid behavior of CT's when bomb is defused
       for (const auto &bot : bots) {
-         if (bot->m_team == m_team && bot->m_isAlive) {
+         if (bot.get () != this && bot->m_team == m_team && bot->m_isAlive) {
             auto defendPoint = graph.getFarest (bot->pev->origin);
 
-            startTask (Task::Camp, TaskPri::Camp, kInvalidNodeIndex, game.time () + rg.get (30.0f, 60.0f), true); // push camp task on to stack
-            startTask (Task::MoveToPosition, TaskPri::MoveToPosition, defendPoint, game.time () + rg.get (3.0f, 6.0f), true); // push move command
+            bot->startTask (Task::Camp, TaskPri::Camp, kInvalidNodeIndex, game.time () + rg.get (30.0f, 60.0f), true); // push camp task on to stack
+            bot->startTask (Task::MoveToPosition, TaskPri::MoveToPosition, defendPoint, game.time () + rg.get (3.0f, 6.0f), true); // push move command
          }
       }
       graph.setBombOrigin (true);
@@ -843,6 +853,7 @@ void Bot::defuseBomb_ () {
    }
    else if (defuseRemainingTime > timeToBlowUp) {
       defuseError = true;
+      outOfTime = true;
    }
    else if (m_states & Sense::SeeingEnemy) {
       const int friends = numFriendsNear (pev->origin, 768.0f);
@@ -867,11 +878,15 @@ void Bot::defuseBomb_ () {
       m_pickupItem = nullptr;
       m_pickupType = Pickup::None;
 
-      selectBestWeapon ();
       resetCollision ();
-
       completeTask ();
 
+      if (outOfTime) {
+         startTask (Task::EscapeFromBomb, TaskPri::EscapeFromBomb, kInvalidNodeIndex, 0.0f, true);
+      }
+      else {
+         selectBestWeapon ();
+      }
       return;
    }
 
@@ -1324,58 +1339,107 @@ void Bot::escapeFromBomb_ () {
 
    if (!bots.isBombPlanted ()) {
       completeTask ();
+      return;
    }
 
    if (isShieldDrawn ()) {
       pev->button |= IN_ATTACK2;
    }
 
-   if (!usesKnife () && m_numEnemiesLeft == 0) {
+   // switch to knife to sprint away whenever not actively seeing an enemy
+   if (!usesKnife () && game.isNullEntity (m_enemy) && !(m_states & Sense::SeeingEnemy)) {
       selectWeaponById (Weapon::Knife);
+   }
+
+   // already reached safe spot (or farthest available node): wait here until bomb explodes
+   if (!cr::fzero (getTask ()->time)) {
+      m_moveToGoal = false;
+      m_checkTerrain = false;
+      m_navTimeset = game.time ();
+      m_moveSpeed = 0.0f;
+      m_strafeSpeed = 0.0f;
+
+      ignoreCollision ();
+
+      if (m_numEnemiesLeft > 0) {
+         pev->button |= IN_DUCK;
+      }
+      return;
    }
 
    // reached destination?
    if (updateNavigation ()) {
-      completeTask (); // we're done
+      getTask ()->time = 1.0f;
 
-      // press duck button if we still have some enemies
+      m_moveToGoal = false;
+      m_checkTerrain = false;
+      m_navTimeset = game.time ();
+      m_moveSpeed = 0.0f;
+      m_strafeSpeed = 0.0f;
+
+      ignoreCollision ();
+
       if (m_numEnemiesLeft > 0) {
-         m_campButtons = IN_DUCK;
+         pev->button |= IN_DUCK;
       }
-
-      // we're reached destination point so just sit down and camp
-      startTask (Task::Camp, TaskPri::Camp, kInvalidNodeIndex, game.time () + 10.0f, true);
+      return;
    }
 
    // didn't choose goal node yet?
-   else if (!hasActiveGoal ()) {
+   if (!hasActiveGoal ()) {
+      const auto &bombOrigin = graph.getBombOrigin ();
       int bestIndex = kInvalidNodeIndex;
 
-      const float safeRadius = rg.get (1513.0f, 2048.0f);
-      float nearestDistanceSq = kInfiniteDistance;
+      if (!bombOrigin.empty ()) {
+         const float safeRadius = rg.get (1513.0f, 2048.0f);
+         const float safeRadiusSq = cr::sqrf (safeRadius);
+         float nearestDistanceSq = kInfiniteDistance;
 
-      for (const auto &path : graph) {
-         if (path.origin.distanceSq (graph.getBombOrigin ()) < cr::sqrf (safeRadius) || isOccupiedNode (path.number)) {
-            continue;
+         // first try: nearest unoccupied node outside blast radius
+         for (const auto &path : graph) {
+            if (path.origin.distanceSq (bombOrigin) < safeRadiusSq || isOccupiedNode (path.number)) {
+               continue;
+            }
+            const float distanceSq = pev->origin.distanceSq (path.origin);
+
+            if (nearestDistanceSq > distanceSq) {
+               nearestDistanceSq = distanceSq;
+               bestIndex = path.number;
+            }
          }
-         const float distanceSq = pev->origin.distanceSq (path.origin);
 
-         if (nearestDistanceSq > distanceSq) {
-            nearestDistanceSq = distanceSq;
-            bestIndex = path.number;
+         // fallback for smaller maps: pick the farthest node from the bomb itself
+         if (bestIndex < 0) {
+            float farthestBombDistSq = 0.0f;
+
+            for (const auto &path : graph) {
+               const float bombDistSq = path.origin.distanceSq (bombOrigin);
+
+               if (bombDistSq > farthestBombDistSq) {
+                  farthestBombDistSq = bombDistSq;
+                  bestIndex = path.number;
+               }
+            }
          }
       }
 
-      if (bestIndex < 0) {
-         bestIndex = graph.getFarest (pev->origin, safeRadius);
-      }
+      ensureCurrentNodeIndex ();
 
-      // still no luck?
-      if (bestIndex < 0) {
-         completeTask (); // we're done
+      // no valid node or already at the safest node: hold position without calling Camp
+      if (!graph.exists (bestIndex) || bestIndex == m_currentNodeIndex) {
+         getTask ()->time = 1.0f;
 
-         // we have no destination point, so just sit down and camp
-         startTask (Task::Camp, TaskPri::Camp, kInvalidNodeIndex, game.time () + 10.0f, true);
+         m_moveToGoal = false;
+         m_checkTerrain = false;
+         m_navTimeset = game.time ();
+         m_moveSpeed = 0.0f;
+         m_strafeSpeed = 0.0f;
+
+         ignoreCollision ();
+
+         if (m_numEnemiesLeft > 0) {
+            pev->button |= IN_DUCK;
+         }
          return;
       }
       m_prevGoalIndex = bestIndex;
@@ -1524,6 +1588,14 @@ void Bot::pickupItem_ () {
       m_aimFlags |= AimFlags::Entity;
 
       if (m_team == Team::CT && itemDistanceSq < cr::sqrf (80.0f)) {
+         if (isOutOfBombTimer ()) {
+            m_pickupItem = nullptr;
+            m_pickupType = Pickup::None;
+
+            completeTask ();
+            startTask (Task::EscapeFromBomb, TaskPri::EscapeFromBomb, kInvalidNodeIndex, 0.0f, true);
+            break;
+         }
          pushChatterMessage (Chatter::DefusingBomb);
 
          // notify team of defusing
