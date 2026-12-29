@@ -2424,7 +2424,7 @@ void Bot::checkRadioQueue () {
 
    case Radio::RegroupTeam:
       // if no more enemies found AND bomb planted, switch to knife to get to bombplace faster
-      if (m_team == Team::CT && !usesKnife () && m_numEnemiesLeft == 0 && bots.isBombPlanted () && getCurrentTaskId () != Task::DefuseBomb) {
+      if (m_team == Team::CT && !usesKnife () && m_numEnemiesLeft == 0 && bots.isBombPlanted () && getCurrentTaskId () != Task::DefuseBomb && getCurrentTaskId () != Task::EscapeFromBomb && !isOutOfBombTimer ()) {
          selectWeaponById (Weapon::Knife);
          clearSearchNodes ();
 
@@ -2738,12 +2738,13 @@ void Bot::frame () {
 
    if (bots.isBombPlanted () && m_team == Team::CT && m_isAlive) {
       const Vector &bombPosition = graph.getBombOrigin ();
+      const auto tid = getCurrentTaskId ();
 
-      if (!m_hasProgressBar && getCurrentTaskId () != Task::EscapeFromBomb && pev->origin.distanceSq (bombPosition) < cr::sqrf (1540.0f) && !isBombDefusing (bombPosition)) {
+      if (!bombPosition.empty () && !m_hasProgressBar && tid != Task::EscapeFromBomb && tid != Task::DefuseBomb && !isOutOfBombTimer () && pev->origin.distanceSq (bombPosition) < cr::sqrf (1540.0f) && !isBombDefusing (bombPosition)) {
          m_itemIgnore = nullptr;
          m_itemCheckTime = game.time ();
 
-         clearTask (getCurrentTaskId ());
+         clearTask (tid);
       }
    }
 
@@ -3662,11 +3663,11 @@ float Bot::getBombTimeleft () {
 }
 
 bool Bot::isOutOfBombTimer () {
-   if (!game.mapIs (MapFlags::Demolition)) {
+   if (!game.mapIs (MapFlags::Demolition) || !bots.isBombPlanted ()) {
       return false;
    }
 
-   if (m_currentNodeIndex == kInvalidNodeIndex || (m_hasProgressBar || getCurrentTaskId () == Task::EscapeFromBomb)) {
+   if (m_currentNodeIndex == kInvalidNodeIndex || m_hasProgressBar || getCurrentTaskId () == Task::EscapeFromBomb) {
       return false; // if CT bot already start defusing, or already escaping, return false
    }
 
@@ -3679,33 +3680,36 @@ bool Bot::isOutOfBombTimer () {
    }
    const auto &bombOrigin = graph.getBombOrigin ();
 
-   // for terrorist, if timer is lower than 13 seconds, return true
-   if (timeLeft < 13.0f && m_team == Team::Terrorist && bombOrigin.distanceSq (pev->origin) < cr::sqrf (964.0f)) {
-      return true;
+   if (bombOrigin.empty ()) {
+      return false;
+   }
+
+   // for terrorist, if timer is lower than 13 seconds and near the bomb, escape
+   if (m_team == Team::Terrorist) {
+      return timeLeft < 13.0f && bombOrigin.distanceSq (pev->origin) < cr::sqrf (964.0f);
    }
    bool hasTeammatesWithDefuserKit = false;
 
    // check if our teammates has defusal kit
    for (const auto &bot : bots) {
-      // search players with defuse kit
-      if (bot.get () != this && bot->m_team == Team::CT && bot->m_hasDefuser && bombOrigin.distanceSq (bot->pev->origin) < cr::sqrf (512.0f)) {
+      if (bot.get () != this && bot->m_isAlive && bot->m_team == Team::CT && bot->m_hasDefuser && bombOrigin.distanceSq (bot->pev->origin) < cr::sqrf (512.0f)) {
          hasTeammatesWithDefuserKit = true;
          break;
       }
    }
 
    // add reach time to left time
-   const float reachTime = graph.calculateTravelTime (pev->maxspeed, m_pathOrigin, bombOrigin);
+   const float reachTime = graph.calculateTravelTime (pev->maxspeed, pev->origin, bombOrigin);
 
-   // for counter-terrorist check alos is we have time to reach position plus average defuse time
-   if ((timeLeft < reachTime + 8.0f && !m_hasDefuser && !hasTeammatesWithDefuserKit) || (timeLeft < reachTime + 4.0f && m_hasDefuser)) {
+   // under 6s no non-kit CT can finish; also escape if travel + defuse exceeds remaining time
+   if (!m_hasDefuser && (timeLeft < 6.0f || (!hasTeammatesWithDefuserKit && timeLeft < reachTime + 10.0f))) {
       return true;
    }
 
-   if (m_hasProgressBar && isOnFloor () && ((m_hasDefuser ? 10.0f : 15.0f) > getBombTimeleft ())) {
+   if (m_hasDefuser && timeLeft < reachTime + 5.0f) {
       return true;
    }
-   return false; // return false otherwise
+   return false;
 }
 
 void Bot::updateHearing () {
@@ -3867,7 +3871,7 @@ bool Bot::isBombDefusing (const Vector &bombOrigin) {
       auto bot = bots[client.ent];
       const auto bombDistanceSq = client.origin.distanceSq (bombOrigin);
 
-      if (bot && !bot->m_isAlive) {
+      if (bot && bot->m_isAlive) {
          if (m_team != bot->m_team || bot->getCurrentTaskId () == Task::EscapeFromBomb) {
             continue; // skip other mess
          }
