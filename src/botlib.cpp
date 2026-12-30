@@ -85,6 +85,49 @@ void Bot::avoidGrenades () {
       m_needAvoidGrenade = 0;
    }
 
+   // PODBot style (mode 1): also block vision across custom_smoke entities when original grenade is removed
+   if (cv_smoke_grenade_checks.int_ () == 1) {
+      game.searchEntities ("classname", "custom_smoke", [&] (edict_t *pent) {
+         if (game.isNullEntity (pent)) {
+            return EntitySearchResult::Continue;
+         }
+         const bool expiredByTimer = pent->v.fuser1 > 0.0f && pent->v.fuser1 <= game.time ();
+         const bool activeByAnimtime = pent->v.animtime > 0.0f && pent->v.fuser1 <= 0.0f;
+         const bool activeByTimer = pent->v.fuser1 > game.time ();
+
+         if (expiredByTimer || (!activeByAnimtime && !activeByTimer)) {
+            return EntitySearchResult::Continue;
+         }
+         Vector entOrigin = pent->v.origin;
+
+         if (entOrigin.empty ()) {
+            entOrigin = game.getEntityOrigin (pent);
+         }
+         Vector checkOrigin = entOrigin;
+         checkOrigin.z += 24.0f;
+
+         if (seesEntity (checkOrigin) && isInFOV (checkOrigin - getEyesPos ()) < pev->fov / 3.0f) {
+            const auto &betweenUs = pev->v_angle.forward ();
+            const auto &betweenNade = (checkOrigin - pev->origin).normalize_apx ();
+            const auto &betweenResult = ((betweenNade.get2d () * 150.0f + checkOrigin) - pev->origin).normalize_apx ();
+
+            if ((betweenNade | betweenUs) > (betweenNade | betweenResult)) {
+               const float distance = checkOrigin.distance (pev->origin);
+
+               // shrink bot's viewing distance to smoke cloud distance
+               if (m_viewDistance > distance) {
+                  m_viewDistance = distance;
+
+                  if (rg.chance (45)) {
+                     pushChatterMessage (Chatter::BehindSmoke);
+                  }
+               }
+            }
+         }
+         return EntitySearchResult::Continue;
+      });
+   }
+
    if (!bots.hasActiveGrenades ()) {
       return;
    }
@@ -3890,8 +3933,8 @@ void Bot::updateHearing () {
          }
       }
 
-      // check if heard enemy can be seen
-      if (checkBodyParts (hearedEnemy)) {
+      // check if heard enemy can be seen (respect smoke clouds in ZBot mode)
+      if (!(cv_smoke_grenade_checks.int_ () == 2 && isLineBlockedBySmoke (getEyesPos (), hearedEnemy->v.origin)) && checkBodyParts (hearedEnemy)) {
          m_enemy = hearedEnemy;
          m_lastEnemy = hearedEnemy;
          m_lastEnemyOrigin = m_enemyOrigin;

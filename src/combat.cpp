@@ -1553,68 +1553,90 @@ bool Bot::hasAnyWeapons () {
 }
 
 bool Bot::isLineBlockedBySmoke (const Vector &from, const Vector &to) {
-   if (!bots.hasActiveGrenades ()) {
-      return false;
-   }
    const Vector delta = to - from;
    const float segLengthSq = delta.lengthSq ();
 
    if (cr::fzero (segLengthSq)) {
       return false;
    }
+   const float segLength = cr::sqrtf (segLengthSq);
    const float smokeRadius = cv_smoke_grenade_radius.float_ ();
    const float smokeRadiusSq = cr::sqrf (smokeRadius);
 
    // sight length covered by smoke clouds
    float smokedLength = 0.0f;
 
-   for (auto pent : bots.getActiveGrenades ()) {
-      if (game.isNullEntity (pent)) {
-         continue;
-      }
-
-      if (pent->v.model.str (9) != kSmokeModelName) {
-         continue;
-      }
-
-      // need drawn models
-      if (pent->v.effects & EF_NODRAW) {
-         continue;
-      }
-
-      // smoke must be on a ground
-      if (!(pent->v.flags & FL_ONGROUND)) {
-         continue;
-      }
-      Vector smokeOrigin {};
-
-      // empty origin means it has not detonated yet, so no cloud to block sight
-      if (!bots.getSmokeDetonationOrigin (pent, smokeOrigin) || smokeOrigin.empty ()) {
-         // support custom smoke plugins that supersede createsmoke.sc and keep the grenade entity frozen/invisible
-         if (pent->v.movetype == MOVETYPE_NONE && pent->v.solid == SOLID_NOT && pent->v.rendermode == kRenderTransAlpha && pent->v.renderamt <= 1.0f) {
-            smokeOrigin = game.getEntityOrigin (pent);
-         }
-         else {
-            continue;
-         }
-      }
-
-      // chord of the sight segment inside the smoke sphere
+   auto addSmokeSphere = [&] (const Vector &smokeOrigin) {
       const Vector rel = from - smokeOrigin;
       const float proj = rel | delta;
       const float disc = proj * proj - segLengthSq * (rel.lengthSq () - smokeRadiusSq);
 
       if (disc <= 0.0f) {
-         continue;
+         return;
       }
       const float root = cr::sqrtf (disc);
       const float enter = cr::max ((-proj - root) / segLengthSq, 0.0f);
       const float exit = cr::min ((-proj + root) / segLengthSq, 1.0f);
 
       if (exit > enter) {
-         smokedLength += (exit - enter) * cr::sqrtf (segLengthSq);
+         smokedLength += (exit - enter) * segLength;
+      }
+   };
+
+   // 1. Standard CS 1.6 smoke grenades (when active)
+   if (bots.hasActiveGrenades ()) {
+      for (auto pent : bots.getActiveGrenades ()) {
+         if (game.isNullEntity (pent)) {
+            continue;
+         }
+
+         if (pent->v.model.str (9) != kSmokeModelName) {
+            continue;
+         }
+
+         // need drawn models
+         if (pent->v.effects & EF_NODRAW) {
+            continue;
+         }
+
+         // smoke must be on a ground
+         if (!(pent->v.flags & FL_ONGROUND)) {
+            continue;
+         }
+         Vector smokeOrigin {};
+
+         // empty origin means it has not detonated yet, so no cloud to block sight
+         if (!bots.getSmokeDetonationOrigin (pent, smokeOrigin) || smokeOrigin.empty ()) {
+            continue;
+         }
+         addSmokeSphere (smokeOrigin);
       }
    }
+
+   // 2. Custom smoke controller entities ("custom_smoke") from smoke_control plugin
+   //    (allows the plugin to delete the original grenade .mdl immediately with zero leftover residue)
+   game.searchEntities ("classname", "custom_smoke", [&] (edict_t *pent) {
+      if (game.isNullEntity (pent)) {
+         return EntitySearchResult::Continue;
+      }
+      const bool expiredByTimer = pent->v.fuser1 > 0.0f && pent->v.fuser1 <= game.time ();
+      const bool activeByAnimtime = pent->v.animtime > 0.0f && pent->v.fuser1 <= 0.0f;
+      const bool activeByTimer = pent->v.fuser1 > game.time ();
+
+      if (expiredByTimer || (!activeByAnimtime && !activeByTimer)) {
+         return EntitySearchResult::Continue;
+      }
+      // Read v.origin directly so smoke still blocks even if absmin/absmax were not linked
+      Vector smokeOrigin = pent->v.origin;
+
+      if (smokeOrigin.empty ()) {
+         smokeOrigin = game.getEntityOrigin (pent);
+      }
+      smokeOrigin.z += 50.0f;
+
+      addSmokeSphere (smokeOrigin);
+      return EntitySearchResult::Continue;
+   });
 
    // bots see thru a short smoked stretch
    return smokedLength > 0.7f * smokeRadius;
