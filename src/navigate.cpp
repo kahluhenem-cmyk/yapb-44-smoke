@@ -1115,6 +1115,11 @@ bool Bot::updateNavigation () {
       desiredDistanceSq = nodeDistanceSq + 1.0f;
    }
 
+   // crouch-jumping onto a crate or ledge lowers origin.z, so accept the jump node once landed near it in 2D
+   if ((m_currentTravelFlags & PathFlag::Jump) && isOnFloor () && pev->origin.distanceSq2d (m_pathOrigin) < cr::sqrf (28.0f) && cr::abs (pev->origin.z - m_pathOrigin.z) <= 38.0f) {
+      desiredDistanceSq = nodeDistanceSq + 1.0f;
+   }
+
    // this allows us to prevent stupid bot behavior when he reaches almost end point of this route, but some one  (other bot eg)
    // is sitting there, so the bot is unable to reach the node because of other player on it, and he starts to jumping and so on
    // here we're clearing task memory data (important!), since task executor may restart goal with one from memory, so this process
@@ -1531,75 +1536,92 @@ bool Bot::findNextBestNode () {
    int busyIndex = kInvalidNodeIndex;
 
    float lessDist[3] = { kInfiniteDistance, kInfiniteDistance, kInfiniteDistance };
-   int lessIndex[3] = { kInvalidNodeIndex, kInvalidNodeIndex , kInvalidNodeIndex };
+   int lessIndex[3] = { kInvalidNodeIndex, kInvalidNodeIndex, kInvalidNodeIndex };
 
    const auto &origin = pev->origin + pev->velocity * m_frameInterval;
    const auto &bucket = graph.getNodesInBucket (origin);
 
-   for (const auto &i : bucket) {
-      const auto &path = graph[i];
+   auto searchBucket = [&] (bool requireConnected, bool preferFlat, bool skipSecondPrev) {
+      for (const auto &i : bucket) {
+         const auto &path = graph[i];
 
-      if (!graph.exists (path.number)) {
-         continue;
+         if (!graph.exists (path.number)) {
+            continue;
+         }
+
+         // skip current and recent nodes to avoid bouncing in a 2-node stuck loop
+         if (path.number == m_currentNodeIndex || path.number == m_previousNodes[0] || (skipSecondPrev && path.number == m_previousNodes[1])) {
+            continue;
+         }
+
+         // avoid climbing back onto elevated crates/ledges while recovering from stuck state
+         if (preferFlat && path.origin.z > pev->origin.z + 24.0f) {
+            continue;
+         }
+
+         // cts with hostages should not pick nodes with no hostage flag
+         if (game.mapIs (MapFlags::HostageRescue) && m_team == Team::CT && (graph[path.number].flags & NodeFlag::NoHostage) && m_hasHostage) {
+            continue;
+         }
+
+         // check we're have link to it
+         if (requireConnected && m_currentNodeIndex != kInvalidNodeIndex && !graph.isConnected (m_currentNodeIndex, path.number)) {
+            continue;
+         }
+
+         // check if node is already used by another bot...
+         if (bots.getRoundStartTime () + 5.0f < game.time () && isOccupiedNode (path.number)) {
+            if (busyIndex == kInvalidNodeIndex) {
+               busyIndex = path.number;
+            }
+            continue;
+         }
+
+         // ignore non-reacheable nodes...
+         if (!isReachableNode (path.number)) {
+            continue;
+         }
+
+         // if we're still here, find some close nodes
+         const float distanceSq = pev->origin.distanceSq (path.origin);
+
+         if (distanceSq < lessDist[0]) {
+            lessDist[2] = lessDist[1];
+            lessIndex[2] = lessIndex[1];
+
+            lessDist[1] = lessDist[0];
+            lessIndex[1] = lessIndex[0];
+
+            lessDist[0] = distanceSq;
+            lessIndex[0] = path.number;
+         }
+         else if (distanceSq < lessDist[1]) {
+            lessDist[2] = lessDist[1];
+            lessIndex[2] = lessIndex[1];
+
+            lessDist[1] = distanceSq;
+            lessIndex[1] = path.number;
+         }
+         else if (distanceSq < lessDist[2]) {
+            lessDist[2] = distanceSq;
+            lessIndex[2] = path.number;
+         }
       }
-      bool skip = !!(path.number == m_currentNodeIndex);
+   };
 
-      // skip current or recent previous node
-      if (path.number == m_previousNodes[0]) {
-         skip = true;
-      }
+   // 1st pass: connected flat node (avoids jumping right back onto a crate)
+   searchBucket (true, true, true);
 
-      // skip node from recent list
-      if (skip) {
-         continue;
-      }
-
-      // cts with hostages should not pick nodes with no hostage flag
-      if (game.mapIs (MapFlags::HostageRescue) && m_team == Team::CT && (graph[path.number].flags & NodeFlag::NoHostage) && m_hasHostage) {
-         continue;
-      }
-
-      // check we're have link to it
-      if (m_currentNodeIndex != kInvalidNodeIndex && !graph.isConnected (m_currentNodeIndex, path.number)) {
-         continue;
-      }
-
-      // check if node is already used by another bot...
-      if (bots.getRoundStartTime () + 5.0f < game.time () && isOccupiedNode (path.number)) {
-         busyIndex = path.number;
-         continue;
-      }
-
-      // ignore non-reacheable nodes...
-      if (!isReachableNode (path.number)) {
-         continue;
-      }
-
-      // if we're still here, find some close nodes
-      const float distanceSq = pev->origin.distanceSq (path.origin);
-
-      if (distanceSq < lessDist[0]) {
-         lessDist[2] = lessDist[1];
-         lessIndex[2] = lessIndex[1];
-
-         lessDist[1] = lessDist[0];
-         lessIndex[1] = lessIndex[0];
-
-         lessDist[0] = distanceSq;
-         lessIndex[0] = path.number;
-      }
-      else if (distanceSq < lessDist[1]) {
-         lessDist[2] = lessDist[1];
-         lessIndex[2] = lessIndex[1];
-
-         lessDist[1] = distanceSq;
-         lessIndex[1] = path.number;
-      }
-      else if (distanceSq < lessDist[2]) {
-         lessDist[2] = distanceSq;
-         lessIndex[2] = path.number;
-      }
+   // 2nd pass: any reachable flat node nearby (handles when m_currentNodeIndex itself is stuck on a crate)
+   if (lessIndex[0] == kInvalidNodeIndex) {
+      searchBucket (false, true, false);
    }
+
+   // 3rd pass: original fallback (connected node at any reachable height)
+   if (lessIndex[0] == kInvalidNodeIndex) {
+      searchBucket (true, false, false);
+   }
+
    int selected = kInvalidNodeIndex;
 
    // now pick random one from chosen
@@ -1626,6 +1648,10 @@ bool Bot::findNextBestNode () {
    if (selected == kInvalidNodeIndex) {
       selected = findNearestNode ();
    }
+   m_currentTravelFlags = 0;
+   m_jumpFinished = false;
+   m_desiredVelocity = nullptr;
+
    changeNodeIndex (selected);
    return true;
 }
@@ -1683,6 +1709,28 @@ void Bot::findValidNode () {
          }
          practice.setDamage (m_team, m_currentNodeIndex, m_currentNodeIndex, damageValue);
       }
+      const auto tid = getCurrentTaskId ();
+      const int stuckGoal = getTask ()->data;
+
+      if (graph.exists (stuckGoal)) {
+         m_goalHist.push (stuckGoal);
+      }
+
+      // abandon unreachable goal so the bot does not route straight back into the same crate/corner loop
+      if (tid == Task::Normal || tid == Task::Hunt || tid == Task::SeekCover) {
+         getTask ()->data = kInvalidNodeIndex;
+         m_prevGoalIndex = kInvalidNodeIndex;
+      }
+      else if (tid == Task::MoveToPosition) {
+         m_prevGoalIndex = kInvalidNodeIndex;
+         m_position = nullptr;
+         completeTask ();
+      }
+
+      m_currentTravelFlags = 0;
+      m_jumpFinished = false;
+      m_desiredVelocity = nullptr;
+
       clearSearchNodes ();
       findNextBestNode ();
    }
