@@ -50,6 +50,12 @@ void Bot::normal_ () {
       getTask ()->data = kInvalidNodeIndex;
    }
 
+   // if terrorist picked up the C4, immediately redirect to a bombsite goal if not already heading to one
+   if (game.mapIs (MapFlags::Demolition) && !bots.isBombPlanted () && m_team == Team::Terrorist && m_hasC4 && getTask ()->data != kInvalidNodeIndex && !(graph[getTask ()->data].flags & NodeFlag::Goal)) {
+      clearSearchNodes ();
+      getTask ()->data = kInvalidNodeIndex;
+   }
+
    // reached the destination (goal) node?
    if (updateNavigation ()) {
       // if we're reached the goal, and there is not enemies, notify the team
@@ -329,13 +335,21 @@ void Bot::huntEnemy_ () {
          destIndex = graph.getNearest (m_lastEnemyOrigin);
       }
 
+      ensureCurrentNodeIndex ();
+
+      if (!graph.exists (destIndex) || destIndex == m_currentNodeIndex) {
+         completeTask ();
+
+         m_prevGoalIndex = kInvalidNodeIndex;
+         m_lastEnemyOrigin = nullptr;
+         return;
+      }
+
       // remember index
       m_prevGoalIndex = destIndex;
       getTask ()->data = destIndex;
 
-      if (destIndex != m_currentNodeIndex) {
-         findPath (m_currentNodeIndex, destIndex, FindPath::Fast);
-      }
+      findPath (m_currentNodeIndex, destIndex, FindPath::Fast);
    }
 
    // bots skill higher than 60?
@@ -523,10 +537,22 @@ void Bot::blind_ () {
       else if (!hasActiveGoal ()) {
          ensureCurrentNodeIndex ();
 
-         m_prevGoalIndex = m_blindNodeIndex;
-         getTask ()->data = m_blindNodeIndex;
+         if (m_blindNodeIndex == m_currentNodeIndex) {
+            m_prevGoalIndex = kInvalidNodeIndex;
+            m_blindNodeIndex = kInvalidNodeIndex;
 
-         findPath (m_currentNodeIndex, m_blindNodeIndex, FindPath::Fast);
+            m_blindMoveSpeed = 0.0f;
+            m_blindSidemoveSpeed = 0.0f;
+            m_blindButton = 0;
+
+            m_states |= Sense::SuspectEnemy;
+         }
+         else {
+            m_prevGoalIndex = m_blindNodeIndex;
+            getTask ()->data = m_blindNodeIndex;
+
+            findPath (m_currentNodeIndex, m_blindNodeIndex, FindPath::Fast);
+         }
       }
    }
    else {
@@ -738,11 +764,20 @@ void Bot::moveToPos_ () {
       }
 
       if (graph.exists (destIndex)) {
-         m_prevGoalIndex = destIndex;
-         getTask ()->data = destIndex;
-
          ensureCurrentNodeIndex ();
-         findPath (m_currentNodeIndex, destIndex, m_pathType);
+
+         if (destIndex == m_currentNodeIndex) {
+            completeTask ();
+
+            m_prevGoalIndex = kInvalidNodeIndex;
+            m_position = nullptr;
+         }
+         else {
+            m_prevGoalIndex = destIndex;
+            getTask ()->data = destIndex;
+
+            findPath (m_currentNodeIndex, destIndex, m_pathType);
+         }
       }
       else {
          completeTask ();
@@ -1069,12 +1104,16 @@ void Bot::followUser_ () {
          }
       }
 
-      if (graph.exists (destIndex) && graph.exists (m_currentNodeIndex)) {
-         m_prevGoalIndex = destIndex;
-         getTask ()->data = destIndex;
+      ensureCurrentNodeIndex ();
 
-         // always take the shortest path
-         findPath (m_currentNodeIndex, destIndex, FindPath::Fast);
+      if (graph.exists (destIndex) && graph.exists (m_currentNodeIndex)) {
+         if (destIndex != m_currentNodeIndex) {
+            m_prevGoalIndex = destIndex;
+            getTask ()->data = destIndex;
+
+            // always take the shortest path
+            findPath (m_currentNodeIndex, destIndex, FindPath::Fast);
+         }
       }
       else {
          m_targetEntity = nullptr;
@@ -1316,16 +1355,19 @@ void Bot::doublejump_ () {
       int destIndex = graph.getNearest (m_doubleJumpOrigin);
 
       if (graph.exists (destIndex)) {
+         ensureCurrentNodeIndex ();
+
          m_prevGoalIndex = destIndex;
          m_travelStartIndex = m_currentNodeIndex;
 
          getTask ()->data = destIndex;
 
-         // always take the shortest path
-         findPath (m_currentNodeIndex, destIndex, FindPath::Fast);
-
          if (m_currentNodeIndex == destIndex) {
             m_jumpReady = true;
+         }
+         else {
+            // always take the shortest path
+            findPath (m_currentNodeIndex, destIndex, FindPath::Fast);
          }
       }
       else {
@@ -1500,6 +1542,21 @@ void Bot::pickupItem_ () {
 
    switch (m_pickupType) {
    case Pickup::DroppedC4:
+      m_aimFlags |= AimFlags::Nav;
+
+      if (m_team != Team::Terrorist || m_hasC4 || bots.isBombPlanted () || (m_pickupItem->v.effects & EF_NODRAW)) {
+         m_pickupItem = nullptr;
+         m_pickupType = Pickup::None;
+         m_loosedBombNodeIndex = kInvalidNodeIndex;
+
+         clearSearchNodes ();
+         completeTask ();
+      }
+      else {
+         m_moveSpeed = pev->maxspeed;
+      }
+      break;
+
    case Pickup::None:
    case Pickup::Items:
       break;

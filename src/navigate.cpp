@@ -121,7 +121,7 @@ int Bot::findBestGoal () {
       }
    }
    else if (game.mapIs (MapFlags::Demolition) && m_team == Team::CT) {
-      if (bots.isBombPlanted () && getCurrentTaskId () != Task::EscapeFromBomb && !graph.getBombOrigin ().empty ()) {
+      if (bots.isBombPlanted () && getCurrentTaskId () != Task::EscapeFromBomb && !isOutOfBombTimer () && !graph.getBombOrigin ().empty ()) {
 
          if (bots.hasBombSay (BombPlantedSay::ChatSay)) {
             pushChatMessage (Chat::Plant);
@@ -185,20 +185,35 @@ int Bot::findBestGoalWhenBombAction () {
    int result = kInvalidNodeIndex;
 
    if (!bots.isBombPlanted ()) {
-      game.searchEntities ("classname", "weaponbox", [&] (edict_t *ent) {
-         if (util.isModel (ent, "backpack.mdl")) {
-            result = graph.getNearest (game.getEntityOrigin (ent));
+      if (!m_hasC4 && !cv_ignore_objectives.bool_ ()) {
+         game.searchEntities ("classname", "weapon_c4", [&] (edict_t *c4Ent) {
+            if (!game.isNullEntity (c4Ent->v.owner) && c4Ent->v.owner->v.classname.str ().startsWith ("weaponbox") && !(c4Ent->v.owner->v.effects & EF_NODRAW)) {
+               result = graph.getNearest (game.getEntityOrigin (c4Ent->v.owner));
 
-            if (graph.exists (result)) {
-               return EntitySearchResult::Break;
+               if (graph.exists (result)) {
+                  return EntitySearchResult::Break;
+               }
             }
-         }
-         return EntitySearchResult::Continue;
-      });
+            return EntitySearchResult::Continue;
+         });
 
-      // found one ?
-      if (graph.exists (result)) {
-         return m_loosedBombNodeIndex = result;
+         if (!graph.exists (result)) {
+            game.searchEntities ("classname", "weaponbox", [&] (edict_t *ent) {
+               if (!(ent->v.effects & EF_NODRAW) && util.isModel (ent, "backpack.mdl")) {
+                  result = graph.getNearest (game.getEntityOrigin (ent));
+
+                  if (graph.exists (result)) {
+                     return EntitySearchResult::Break;
+                  }
+               }
+               return EntitySearchResult::Continue;
+            });
+         }
+
+         // found one ?
+         if (graph.exists (result)) {
+            return m_loosedBombNodeIndex = result;
+         }
       }
 
       // forcing terrorist bot to not move to another bomb spot
@@ -974,7 +989,10 @@ bool Bot::updateNavigation () {
                }
                if (foundGround) {
                   changeNodeIndex (m_previousNodes[0]);
-                  findPath (m_previousNodes[0], previousNode, m_pathType);
+
+                  if (graph.exists (m_currentNodeIndex) && graph.exists (previousNode) && m_currentNodeIndex != previousNode) {
+                     findPath (m_currentNodeIndex, previousNode, m_pathType);
+                  }
                }
             }
          }
@@ -1427,7 +1445,7 @@ bool Bot::updateLiftHandling () {
             clearSearchNodes ();
             findNextBestNode ();
 
-            if (graph.exists (m_previousNodes[2])) {
+            if (graph.exists (m_currentNodeIndex) && graph.exists (m_previousNodes[2]) && m_currentNodeIndex != m_previousNodes[2]) {
                findPath (m_currentNodeIndex, m_previousNodes[2], FindPath::Fast);
             }
             return false;
@@ -1677,6 +1695,7 @@ int Bot::changeNodeIndex (int index) {
    m_previousNodes[4] = m_previousNodes[3];
    m_previousNodes[3] = m_previousNodes[2];
    m_previousNodes[2] = m_previousNodes[1];
+   m_previousNodes[1] = m_previousNodes[0];
    m_previousNodes[0] = m_currentNodeIndex;
 
    m_currentNodeIndex = index;
@@ -2148,6 +2167,8 @@ bool Bot::advanceMovement () {
    auto changeNextGoal = [&] {
       const int newGoal = findBestGoal ();
 
+      ensureCurrentNodeIndex ();
+
       m_prevGoalIndex = newGoal;
       m_chosenGoalIndex = newGoal;
 
@@ -2155,7 +2176,7 @@ bool Bot::advanceMovement () {
       getTask ()->data = newGoal;
 
       // do path finding if it's not the current node
-      if (newGoal != m_currentNodeIndex) {
+      if (graph.exists (m_currentNodeIndex) && graph.exists (newGoal) && newGoal != m_currentNodeIndex) {
          findPath (m_currentNodeIndex, newGoal, m_pathType);
       }
    };
@@ -3049,18 +3070,26 @@ void Bot::syncFindPath (int srcIndex, int destIndex, FindPath pathType) {
    ScopedUnlock <Mutex> unlock (m_pathFindLock);
 
    if (!graph.exists (srcIndex)) {
-      srcIndex = changeNodeIndex (graph.getNearestNoBuckets (pev->origin, 256.0f));
+      const int nearest = graph.getNearestNoBuckets (pev->origin, 256.0f);
+      srcIndex = graph.exists (nearest) ? changeNodeIndex (nearest) : kInvalidNodeIndex;
 
       if (!graph.exists (srcIndex)) {
          printf ("%s source path index not valid (%d).\n", __func__, srcIndex);
          return;
       }
    }
-   else if (!graph.exists (destIndex) || destIndex == srcIndex) {
+
+   if (!graph.exists (destIndex) || destIndex == srcIndex) {
       destIndex = graph.getNearestNoBuckets (pev->origin, kInfiniteDistance, NodeFlag::Goal);
 
       if (!graph.exists (destIndex) || srcIndex == destIndex) {
-         destIndex = graph.random ();
+         for (int attempt = 0; attempt < 8; ++attempt) {
+            destIndex = graph.random ();
+
+            if (graph.exists (destIndex) && destIndex != srcIndex) {
+               break;
+            }
+         }
 
          if (!graph.exists (destIndex)) {
             printf ("%s dest path index not valid (%d).\n", __func__, destIndex);

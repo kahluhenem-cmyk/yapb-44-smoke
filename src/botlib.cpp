@@ -335,6 +335,62 @@ void Bot::updatePickups () {
    const auto &interesting = bots.getInterestingEntities ();
    const float radius = cr::sqrf (cv_object_pickup_radius.float_ ());
 
+   // detect dropped C4 reliably (works even with custom C4/backpack models)
+   edict_t *droppedC4Box = nullptr;
+
+   if (game.mapIs (MapFlags::Demolition) && !bots.isBombPlanted ()) {
+      game.searchEntities ("classname", "weapon_c4", [&] (edict_t *c4Ent) {
+         if (!game.isNullEntity (c4Ent->v.owner) && c4Ent->v.owner->v.classname.str ().startsWith ("weaponbox") && !(c4Ent->v.owner->v.effects & EF_NODRAW)) {
+            droppedC4Box = c4Ent->v.owner;
+            return EntitySearchResult::Break;
+         }
+         return EntitySearchResult::Continue;
+      });
+
+      if (game.isNullEntity (droppedC4Box)) {
+         game.searchEntities ("classname", "weaponbox", [&] (edict_t *boxEnt) {
+            if (!(boxEnt->v.effects & EF_NODRAW) && util.isModel (boxEnt, "backpack.mdl")) {
+               droppedC4Box = boxEnt;
+               return EntitySearchResult::Break;
+            }
+            return EntitySearchResult::Continue;
+         });
+      }
+   }
+
+   // terrorists always prioritize picking up a nearby dropped C4 over ground weapons
+   if (!game.isNullEntity (droppedC4Box) && m_team == Team::Terrorist && !m_hasC4 && !cv_ignore_objectives.bool_ ()) {
+      const Vector &c4Origin = game.getEntityOrigin (droppedC4Box);
+      const float c4DistSq = pev->origin.distanceSq (c4Origin);
+      const float c4SearchRadiusSq = cr::max (radius, cr::sqrf (650.0f));
+
+      if (c4DistSq <= c4SearchRadiusSq && cr::abs (c4Origin.z - pev->origin.z) <= 128.0f && c4Origin.z <= getEyesPos ().z + 50.0f && !isDeadlyMove (c4Origin)) {
+         if (c4DistSq < cr::sqrf (160.0f) || seesEntity (c4Origin) || seesItem (c4Origin, droppedC4Box->v.classname.str ())) {
+            bool otherCloser = false;
+
+            if (c4DistSq > cr::sqrf (200.0f)) {
+               for (const auto &other : bots) {
+                  if (other.get () != this && other->m_isAlive && other->m_team == m_team && other->m_pickupItem == droppedC4Box && other->pev->origin.distanceSq (c4Origin) < c4DistSq) {
+                     otherCloser = true;
+                     break;
+                  }
+               }
+            }
+
+            if (!otherCloser) {
+               if (m_pickupItem != droppedC4Box) {
+                  pushChatterMessage (Chatter::FoundC4);
+                  clearSearchNodes ();
+               }
+               m_destOrigin = c4Origin;
+               m_pickupItem = droppedC4Box;
+               m_pickupType = Pickup::DroppedC4;
+               return;
+            }
+         }
+      }
+   }
+
    if (!game.isNullEntity (m_pickupItem)) {
       bool itemExists = false;
       auto pickupItem = m_pickupItem;
@@ -406,7 +462,7 @@ void Bot::updatePickups () {
             allowPickup = true;
             pickupType = Pickup::Hostage;
          }
-         else if (isDemolitionMap && isWeaponBox && model == "backpack.mdl") {
+         else if (isDemolitionMap && isWeaponBox && (ent == droppedC4Box || model == "backpack.mdl")) {
             allowPickup = true;
             pickupType = Pickup::DroppedC4;
          }
@@ -697,7 +753,7 @@ void Bot::updatePickups () {
             return;
          }
       }
-      const float highOffset = (m_pickupType == Pickup::Hostage || m_pickupType == Pickup::PlantedC4) ? 50.0f : 20.0f;
+      const float highOffset = (m_pickupType == Pickup::Hostage || m_pickupType == Pickup::PlantedC4 || m_pickupType == Pickup::DroppedC4) ? 50.0f : 20.0f;
 
       // check if item is too high to reach, check if getting the item would hurt bot
       if (pickupPos.z > getEyesPos ().z + highOffset || isDeadlyMove (pickupPos)) {
@@ -718,11 +774,13 @@ void Bot::ensureEntitiesClear () {
    const auto tid = getCurrentTaskId ();
 
    if (tid == Task::PickupItem || (m_states & Sense::PickupItem)) {
-      if (!game.isNullEntity (m_pickupItem) && !m_hasProgressBar) {
+      const bool isBombPickup = (m_pickupType == Pickup::DroppedC4 || m_pickupType == Pickup::PlantedC4);
+
+      if (!game.isNullEntity (m_pickupItem) && !m_hasProgressBar && !isBombPickup) {
          m_itemIgnore = m_pickupItem; // clear these pointers, bot might be stuck getting to them
       }
 
-      m_itemCheckTime = game.time () + 5.0f;
+      m_itemCheckTime = game.time () + (isBombPickup ? 0.5f : 5.0f);
       m_pickupType = Pickup::None;
       m_pickupItem = nullptr;
 
@@ -1874,7 +1932,10 @@ void Bot::filterTasks () {
    if (!game.isNullEntity (m_pickupItem) && getCurrentTaskId () != Task::EscapeFromBomb) {
       m_states |= Sense::PickupItem;
 
-      if (m_pickupType == Pickup::Button) {
+      if (m_pickupType == Pickup::DroppedC4 && m_team == Team::Terrorist) {
+         filter[Task::PickupItem].desire = 85.0f; // prioritize picking up dropped C4 over roaming
+      }
+      else if (m_pickupType == Pickup::Button) {
          filter[Task::PickupItem].desire = 50.0f; // always pickup button
       }
       else {
@@ -2745,6 +2806,49 @@ void Bot::frame () {
          m_itemCheckTime = game.time ();
 
          clearTask (tid);
+      }
+   }
+   else if (!bots.isBombPlanted () && game.mapIs (MapFlags::Demolition) && m_team == Team::Terrorist && m_isAlive && !m_hasC4 && !cv_ignore_objectives.bool_ () && !(m_states & Sense::SeeingEnemy)) {
+      const auto tid = getCurrentTaskId ();
+
+      if (tid != Task::PickupItem && tid != Task::Attack && tid != Task::Blind && tid != Task::PlantBomb && tid != Task::EscapeFromBomb) {
+         edict_t *droppedC4 = nullptr;
+
+         game.searchEntities ("classname", "weapon_c4", [&] (edict_t *c4Ent) {
+            if (!game.isNullEntity (c4Ent->v.owner) && c4Ent->v.owner->v.classname.str ().startsWith ("weaponbox") && !(c4Ent->v.owner->v.effects & EF_NODRAW)) {
+               droppedC4 = c4Ent->v.owner;
+               return EntitySearchResult::Break;
+            }
+            return EntitySearchResult::Continue;
+         });
+
+         if (game.isNullEntity (droppedC4)) {
+            game.searchEntities ("classname", "weaponbox", [&] (edict_t *boxEnt) {
+               if (!(boxEnt->v.effects & EF_NODRAW) && util.isModel (boxEnt, "backpack.mdl")) {
+                  droppedC4 = boxEnt;
+                  return EntitySearchResult::Break;
+               }
+               return EntitySearchResult::Continue;
+            });
+         }
+
+         if (!game.isNullEntity (droppedC4)) {
+            const Vector &c4Origin = game.getEntityOrigin (droppedC4);
+
+            if (pev->origin.distanceSq (c4Origin) < cr::sqrf (1200.0f)) {
+               if (m_itemIgnore == droppedC4) {
+                  m_itemIgnore = nullptr;
+               }
+               m_itemCheckTime = game.time ();
+
+               const int c4Node = graph.getNearest (c4Origin);
+
+               if (tid == Task::Normal && graph.exists (c4Node) && getTask ()->data != c4Node && c4Node != m_currentNodeIndex) {
+                  clearSearchNodes ();
+                  getTask ()->data = kInvalidNodeIndex;
+               }
+            }
+         }
       }
    }
 
