@@ -1017,8 +1017,8 @@ void Bot::fireWeapons () {
       return;
    }
 
-   // use knife if near and good difficulty (l33t dude!)
-   if (cv_stab_close_enemies.bool_ () && m_difficulty >= Difficulty::Normal && m_healthValue > 80.0f && !game.isNullEntity (m_enemy) && m_healthValue >= m_enemy->v.health && distance < 100.0f && !isOnLadder () && !isGroupOfEnemies (pev->origin)) {
+   // use knife if near and good difficulty (l33t dude!) — only on the same floor and never while stacked
+   if (cv_stab_close_enemies.bool_ () && m_difficulty >= Difficulty::Normal && m_healthValue > 80.0f && !game.isNullEntity (m_enemy) && m_healthValue >= m_enemy->v.health && distance < 100.0f && cr::abs (m_enemy->v.origin.z - pev->origin.z) <= 45.0f && pev->groundentity != m_enemy && m_enemy->v.groundentity != ent () && !isOnLadder () && !isGroupOfEnemies (pev->origin)) {
       selectWeapons (distance, selectIndex, selectId, choosenWeapon);
       return;
    }
@@ -1163,6 +1163,28 @@ void Bot::focusEnemy () {
 void Bot::attackMovement () {
    // no enemy? no need to do strafing
    if (game.isNullEntity (m_enemy)) {
+      return;
+   }
+
+   // anti-stacking: if standing on enemy's head or enemy is on our head, slide off and pull firearm
+   if (pev->groundentity == m_enemy || m_enemy->v.groundentity == ent ()) {
+      m_moveSpeed = -pev->maxspeed;
+
+      if (!checkWallOnRight ()) {
+         m_strafeSpeed = pev->maxspeed;
+      }
+      else if (!checkWallOnLeft ()) {
+         m_strafeSpeed = -pev->maxspeed;
+      }
+      else {
+         m_strafeSpeed = 0.0f;
+      }
+      pev->button &= ~(IN_JUMP | IN_DUCK);
+
+      if (!isJasonMode () && usesKnife () && hasAnyWeapons () && !m_isUsingGrenade) {
+         selectBestWeapon ();
+      }
+      ignoreCollision ();
       return;
    }
 
@@ -1554,12 +1576,6 @@ bool Bot::isLineBlockedBySmoke (const Vector &from, const Vector &to) {
       if (pent->v.model.str (9) != kSmokeModelName) {
          continue;
       }
-      Vector smokeOrigin {};
-
-      // empty origin means it has not detonated yet, so no cloud to block sight
-      if (!bots.getSmokeDetonationOrigin (pent, smokeOrigin) || smokeOrigin.empty ()) {
-         continue;
-      }
 
       // need drawn models
       if (pent->v.effects & EF_NODRAW) {
@@ -1569,6 +1585,18 @@ bool Bot::isLineBlockedBySmoke (const Vector &from, const Vector &to) {
       // smoke must be on a ground
       if (!(pent->v.flags & FL_ONGROUND)) {
          continue;
+      }
+      Vector smokeOrigin {};
+
+      // empty origin means it has not detonated yet, so no cloud to block sight
+      if (!bots.getSmokeDetonationOrigin (pent, smokeOrigin) || smokeOrigin.empty ()) {
+         // support custom smoke plugins that supersede createsmoke.sc and keep the grenade entity frozen/invisible
+         if (pent->v.movetype == MOVETYPE_NONE && pent->v.solid == SOLID_NOT && pent->v.rendermode == kRenderTransAlpha && pent->v.renderamt <= 1.0f) {
+            smokeOrigin = game.getEntityOrigin (pent);
+         }
+         else {
+            continue;
+         }
       }
 
       // chord of the sight segment inside the smoke sphere
@@ -1788,6 +1816,7 @@ void Bot::updateProximityJasonMode () {
    const int smokeMode = cv_smoke_grenade_checks.int_ ();
 
    bool enemyClose = false;
+   bool stackedWithEnemy = false;
 
    for (const auto &client : util.getClients ()) {
       if (!(client.flags & ClientFlags::Used) || !(client.flags & ClientFlags::Alive) || !client.ent || client.ent == ent ()) {
@@ -1799,6 +1828,17 @@ void Bot::updateProximityJasonMode () {
       }
 
       if (!util.isAlive (client.ent) || isEnemyHidden (client.ent) || isEnemyInvincible (client.ent) || isEnemyNoTarget (client.ent)) {
+         continue;
+      }
+
+      // never use proximity knife mode if stacked on enemy's head or enemy is on our head
+      if (pev->groundentity == client.ent || client.ent->v.groundentity == ent ()) {
+         stackedWithEnemy = true;
+         continue;
+      }
+
+      // ignore enemies on a different elevation (ledges, walls, different floors)
+      if (cr::abs (client.ent->v.origin.z - pev->origin.z) > 45.0f) {
          continue;
       }
 
@@ -1820,10 +1860,22 @@ void Bot::updateProximityJasonMode () {
          if (!seesEntity (client.ent->v.origin) && !seesEntity (client.ent->v.origin + client.ent->v.view_ofs)) {
             continue;
          }
+
+         // check waist/body clearance so bots don't pull knife across low walls, crates or ledges
+         TraceResult tr {};
+         game.testLine (pev->origin, client.ent->v.origin, TraceIgnore::Monsters, ent (), &tr);
+
+         if (tr.flFraction < 1.0f) {
+            continue;
+         }
       }
 
       enemyClose = true;
       break;
+   }
+
+   if (stackedWithEnemy) {
+      enemyClose = false;
    }
 
    if (enemyClose) {
@@ -1841,8 +1893,9 @@ void Bot::updateProximityJasonMode () {
          }
       }
    }
-   else if (wasProximity && m_proximityJasonTime < game.time ()) {
+   else if (wasProximity && (stackedWithEnemy || m_proximityJasonTime < game.time ())) {
       m_proximityJasonMode = false;
+      m_proximityJasonTime = 0.0f;
 
       if (!isJasonMode () && usesKnife () && hasAnyWeapons () && !m_isUsingGrenade) {
          const auto tid = getCurrentTaskId ();
