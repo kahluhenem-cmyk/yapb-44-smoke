@@ -133,8 +133,8 @@ void Bot::setAimDirection () {
    else if (flags & AimFlags::LastEnemy) {
       m_lookAt = m_lastEnemyOrigin;
 
-      // did bot just see enemy and is quite aggressive?
-      if (m_seeEnemyTime + 2.0f - m_actualReactionTime + m_baseAgressionLevel > game.time ()) {
+      // did bot just see enemy and is quite aggressive? (skip blind-firing while escaping C4)
+      if (getCurrentTaskId () != Task::EscapeFromBomb && m_seeEnemyTime + 2.0f - m_actualReactionTime + m_baseAgressionLevel > game.time ()) {
 
          // feel free to fire if shootable
          if (!usesSniper () && lastEnemyShootable ()) {
@@ -204,20 +204,26 @@ void Bot::setAimDirection () {
          state.resetTime = game.time ();
 
          if (state.campDriftUntil < game.time ()) {
-            state.campYawOffset = rg.get (-5.0f, 5.0f);
-            state.campPitchOffset = rg.get (-0.8f, 0.8f);
-            state.campDriftUntil = game.time () + rg.get (1.8f, 3.4f);
+            state.campYawOffset = rg.get (-3.5f, 3.5f);
+            state.campPitchOffset = rg.get (-0.5f, 0.5f);
+            state.campDriftUntil = game.time () + rg.get (2.2f, 4.0f);
          }
          const Vector eyes = getEyesPos ();
          const Vector toSafe = m_lookAtSafe - eyes;
          const float safeDist = toSafe.length ();
 
-         if (safeDist > 48.0f) {
+         if (safeDist > 120.0f) {
             Vector ang = toSafe.angles ();
             ang.y = cr::wrapAngle (ang.y + state.campYawOffset);
-            ang.x = cr::clamp (ang.x + state.campPitchOffset, -75.0f, 75.0f);
+            ang.x = cr::clamp (ang.x + state.campPitchOffset, -60.0f, 60.0f);
 
-            m_lookAt = eyes + ang.forward () * safeDist;
+            const Vector drifted = eyes + ang.forward () * safeDist;
+            TraceResult tr {};
+            game.testLine (eyes, drifted, TraceIgnore::Monsters, ent (), &tr);
+
+            if (tr.flFraction >= 0.55f) {
+               m_lookAt = drifted;
+            }
          }
       }
    }

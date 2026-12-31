@@ -1871,140 +1871,181 @@ int Bot::findBombNode () {
 }
 
 int Bot::findDefendNode (const Vector &origin) {
-   // this function tries to find a good position which has a line of sight to a position,
-   // provides enough cover point, and is far away from the defending position
+   // find a strategic defense position around 'origin' (never standing right on top of the C4),
+   // with clear eye-height sightline, cover/camp preference, and spacing from teammates
 
    ensureCurrentNodeIndex ();
    TraceResult tr {};
 
    int nodeIndex[kMaxNodeLinks] {};
-   float nearestDistance[kMaxNodeLinks] {};
+   float nodeScore[kMaxNodeLinks] {};
 
    for (int i = 0; i < kMaxNodeLinks; ++i) {
       nodeIndex[i] = kInvalidNodeIndex;
-      nearestDistance[i] = 128.0f;
+      nodeScore[i] = -99999.0f;
    }
 
    const int posIndex = graph.getNearest (origin);
-   int srcIndex = m_currentNodeIndex;
+   const int srcIndex = m_currentNodeIndex;
 
-   // max search distance
-   const auto kMaxDistance = cr::clamp (static_cast <float> (148 * bots.getBotCount ()), 256.0f, 1024.0f);
+   constexpr float kMinDefendDist = 175.0f;
+   constexpr float kMaxDefendDist = 920.0f;
+   const float minDefendDistSq = cr::sqrf (kMinDefendDist);
+   const float maxDefendDistSq = cr::sqrf (kMaxDefendDist);
 
-   // some of points not found, return random one
    if (srcIndex == kInvalidNodeIndex || posIndex == kInvalidNodeIndex) {
       return graph.random ();
    }
 
-   // find the best node now
+   const Vector defendEyeTarget = origin + Vector (0.0f, 0.0f, 38.0f);
+   const int highestDamage = cr::max (1, practice.getHighestDamageForTeam (m_team));
+
+   auto hasTeammateNear = [&] (const Vector &spot) -> bool {
+      for (const auto &client : util.getClients ()) {
+         if (!(client.flags & ClientFlags::Used) || !(client.flags & ClientFlags::Alive) || client.team != m_team || client.ent == ent ()) {
+            continue;
+         }
+
+         if (client.origin.distanceSq2d (spot) < cr::sqrf (160.0f)) {
+            return true;
+         }
+      }
+      return false;
+   };
+
+   // evaluate strategic defense spots around 'origin'
    for (const auto &path : graph) {
-      // exclude ladder & current nodes
-      if ((path.flags & NodeFlag::Ladder) || path.number == srcIndex || !vistab.visible (path.number, posIndex)) {
+      if ((path.flags & (NodeFlag::Ladder | NodeFlag::Lift)) || path.number == posIndex || !vistab.visible (path.number, posIndex)) {
          continue;
       }
 
-      // use the 'real' path finding distances
-      auto distance = planner.dist (srcIndex, path.number);
+      // never pick a spot right on top of the bomb/target or way outside the site perimeter
+      const float distToOriginSq = path.origin.distanceSq2d (origin);
 
-      // skip nodes too far
-      if (distance > kMaxDistance) {
+      if (distToOriginSq < minDefendDistSq || distToOriginSq > maxDefendDistSq) {
          continue;
       }
 
-      // skip occupied points
       if (isOccupiedNode (path.number)) {
          continue;
       }
-      game.testLine (path.origin, graph[posIndex].origin, TraceIgnore::Glass, ent (), &tr);
 
-      // check if line not hit anything
-      if (!cr::fequal (tr.flFraction, 1.0f)) {
+      // require genuine eye-level line of sight to the defended area (defuser height)
+      const Vector candidateEye = path.origin + Vector (0.0f, 0.0f, 32.0f);
+      game.testLine (candidateEye, defendEyeTarget, TraceIgnore::Glass, ent (), &tr);
+
+      if (tr.flFraction < 0.95f) {
          continue;
       }
 
-      if (distance > nearestDistance[0]) {
-         nodeIndex[0] = path.number;
-         nearestDistance[0] = distance;
+      const float distToOrigin = cr::sqrtf (distToOriginSq);
+      float score = 100.0f;
+
+      // ideal tactical standoff distance (220 - 680 units from C4)
+      if (distToOrigin >= 220.0f && distToOrigin <= 680.0f) {
+         score += 45.0f;
       }
-      else if (distance > nearestDistance[1]) {
-         nodeIndex[1] = path.number;
-         nearestDistance[1] = distance;
+      else {
+         score += 15.0f;
       }
-      else if (distance > nearestDistance[2]) {
-         nodeIndex[2] = path.number;
-         nearestDistance[2] = distance;
+
+      // prefer dedicated camp / sniper positions around the bombsite
+      if (path.flags & NodeFlag::Camp) {
+         score += 55.0f;
       }
-      else if (distance > nearestDistance[3]) {
-         nodeIndex[3] = path.number;
-         nearestDistance[3] = distance;
+
+      if (usesSniper () && (path.flags & NodeFlag::Sniper)) {
+         score += 65.0f;
       }
-      else if (distance > nearestDistance[4]) {
-         nodeIndex[4] = path.number;
-         nearestDistance[4] = distance;
+
+      // slightly prefer lower-damage cover positions and spread defenders apart
+      const int practiceDamage = (practice.getDamage (m_team, path.number, path.number) * 100) / highestDamage;
+      score -= static_cast <float> (practiceDamage) * 0.35f;
+
+      if (hasTeammateNear (path.origin)) {
+         score -= 60.0f;
       }
-      else if (distance > nearestDistance[5]) {
-         nodeIndex[5] = path.number;
-         nearestDistance[5] = distance;
+
+      // prefer spots that aren't excessively far to walk to from our current position
+      const float walkDist = planner.dist (srcIndex, path.number);
+      score -= cr::clamp (walkDist * 0.015f, 0.0f, 30.0f);
+
+      // slight randomness so bots vary their post-plant setups across rounds
+      score += rg.get (0.0f, 18.0f);
+
+      // insert into top-kMaxNodeLinks list (highest score first)
+      int worstSlot = 0;
+
+      for (int i = 1; i < kMaxNodeLinks; ++i) {
+         if (nodeScore[i] < nodeScore[worstSlot]) {
+            worstSlot = i;
+         }
       }
-      else if (distance > nearestDistance[6]) {
-         nodeIndex[6] = path.number;
-         nearestDistance[6] = distance;
-      }
-      else if (distance > nearestDistance[7]) {
-         nodeIndex[7] = path.number;
-         nearestDistance[7] = distance;
+
+      if (score > nodeScore[worstSlot]) {
+         nodeIndex[worstSlot] = path.number;
+         nodeScore[worstSlot] = score;
       }
    }
 
-   // use statistic if we have them
-   for (int i = 0; i < kMaxNodeLinks; ++i) {
-      if (nodeIndex[i] != kInvalidNodeIndex) {
-         int practiceDamage = practice.getDamage (m_team, nodeIndex[i], nodeIndex[i]);
-         practiceDamage = (practiceDamage * 100) / practice.getHighestDamageForTeam (m_team);
-
-         nearestDistance[i] = static_cast <float> ((practiceDamage * 100) / 8192);
-         nearestDistance[i] += static_cast <float> (practiceDamage);
-      }
-   }
+   // sort top candidates descending by score
    bool sorting = false;
 
-   // sort resulting nodes for farest distance
    do {
       sorting = false;
 
-      // completely sort the data
       for (int i = 0; i < kMaxNodeLinks - 1; ++i) {
-         if (nodeIndex[i] != kInvalidNodeIndex && nodeIndex[i + 1] != kInvalidNodeIndex && nearestDistance[i] > nearestDistance[i + 1]) {
+         if (nodeIndex[i] != kInvalidNodeIndex && nodeIndex[i + 1] != kInvalidNodeIndex && nodeScore[i] < nodeScore[i + 1]) {
             cr::swap (nodeIndex[i], nodeIndex[i + 1]);
-            cr::swap (nearestDistance[i], nearestDistance[i + 1]);
+            cr::swap (nodeScore[i], nodeScore[i + 1]);
 
             sorting = true;
          }
       }
    } while (sorting);
 
+   // fallback if bomb is tucked behind solid cover: pick a nearby strategic spot 175-850u away (still never on top of C4)
    if (nodeIndex[0] == kInvalidNodeIndex) {
       IntArray found;
 
       for (const auto &path : graph) {
-         if (origin.distanceSq (path.origin) < cr::sqrf (kMaxDistance) && vistab.visible (path.number, posIndex) && !isOccupiedNode (path.number)) {
+         if ((path.flags & (NodeFlag::Ladder | NodeFlag::Lift)) || path.number == posIndex || isOccupiedNode (path.number)) {
+            continue;
+         }
+         const float distSq = origin.distanceSq2d (path.origin);
+
+         if (distSq >= minDefendDistSq && distSq <= cr::sqrf (850.0f) && vistab.visible (path.number, posIndex)) {
             found.push (path.number);
          }
       }
 
       if (found.empty ()) {
-         return graph.random (); // most worst case, since there a evil error in nodes
+         for (const auto &path : graph) {
+            if ((path.flags & (NodeFlag::Ladder | NodeFlag::Lift)) || path.number == posIndex || isOccupiedNode (path.number)) {
+               continue;
+            }
+            const float distSq = origin.distanceSq2d (path.origin);
+
+            if (distSq >= cr::sqrf (140.0f) && distSq <= cr::sqrf (850.0f)) {
+               found.push (path.number);
+            }
+         }
+      }
+
+      if (found.empty ()) {
+         return graph.random ();
       }
       return found.random ();
    }
-   int index = 0;
+   int count = 0;
 
-   for (; index < kMaxNodeLinks; ++index) {
-      if (nodeIndex[index] == kInvalidNodeIndex) {
+   for (; count < kMaxNodeLinks; ++count) {
+      if (nodeIndex[count] == kInvalidNodeIndex) {
          break;
       }
    }
-   return nodeIndex[rg.get (0, (index - 1) / 2)];
+   const int topPool = cr::max (0, cr::min (count - 1, 2));
+   return nodeIndex[rg.get (0, topPool)];
 }
 
 int Bot::findCoverNode (float maxDistance) {
@@ -2949,39 +2990,55 @@ bool Bot::isDeadlyMove (const Vector &to) {
 }
 
 int Bot::getRandomCampDir () {
-   // find a good node to look at when camping
+   // find a genuinely visible open node/corridor to look at when camping (never behind walls or underfoot)
 
    ensureCurrentNodeIndex ();
-   constexpr int kMaxNodesToSearch = 5;
+   constexpr int kMaxNodesToSearch = 6;
 
    int count = 0, indices[kMaxNodesToSearch] {};
    float distTab[kMaxNodesToSearch] {};
    uint16_t visibility[kMaxNodesToSearch] {};
 
+   const Vector eyes = getEyesPos ();
+   TraceResult tr {};
+
    for (const auto &path : graph) {
       if (m_currentNodeIndex == path.number || !vistab.visible (m_currentNodeIndex, path.number)) {
          continue;
       }
+      const float distSq2d = pev->origin.distanceSq2d (path.origin);
+
+      // ignore underfoot/too-close nodes that would make the bot stare down at the floor
+      if (distSq2d < cr::sqrf (160.0f)) {
+         continue;
+      }
+      const Vector aimPoint = path.origin + Vector (0.0f, 0.0f, 28.0f);
+
+      if (cr::abs (aimPoint.z - eyes.z) > cr::sqrtf (distSq2d) * 0.65f) {
+         continue;
+      }
+
+      game.testLine (eyes, aimPoint, TraceIgnore::Monsters, ent (), &tr);
+
+      // reject wall-blocked nodes so the bot never stares into a wall or crate
+      if (tr.flFraction < 0.88f) {
+         continue;
+      }
+      const float distanceSq = pev->origin.distanceSq (path.origin);
+      const uint16_t visBits = path.vis.crouch + path.vis.stand;
 
       if (count < kMaxNodesToSearch) {
          indices[count] = path.number;
-
-         distTab[count] = pev->origin.distanceSq (path.origin);
-         visibility[count] = path.vis.crouch + path.vis.stand;
-
+         distTab[count] = distanceSq;
+         visibility[count] = visBits;
          ++count;
       }
       else {
-         const float distanceSq = pev->origin.distanceSq (path.origin);
-         uint16_t visBits = path.vis.crouch + path.vis.stand;
-
          for (int j = 0; j < kMaxNodesToSearch; ++j) {
             if (visBits >= visibility[j] && distanceSq > distTab[j]) {
                indices[j] = path.number;
-
                distTab[j] = distanceSq;
                visibility[j] = visBits;
-
                break;
             }
          }
@@ -2992,7 +3049,7 @@ int Bot::getRandomCampDir () {
    if (count >= 0) {
       return indices[rg.get (0, count)];
    }
-   return graph.random ();
+   return m_currentNodeIndex != kInvalidNodeIndex ? m_currentNodeIndex : graph.random ();
 }
 
 void Bot::setStrafeSpeed (const Vector &moveDir, float strafeSpeed) {

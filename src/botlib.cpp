@@ -1709,6 +1709,9 @@ void Bot::overrideConditions () {
       }
       completeTask (); // complete current task
 
+      m_isReloading = false;
+      m_reloadState = Reload::None;
+
       // then start escape from bomb immediate
       startTask (Task::EscapeFromBomb, TaskPri::EscapeFromBomb, kInvalidNodeIndex, 0.0f, true);
    }
@@ -2201,6 +2204,7 @@ void Bot::startTask (Task id, float desire, int data, float time, bool resume) {
    }
 
    if (tid == Task::Camp) {
+      m_nextCampDirTime = 0.0f;
       selectBestWeapon ();
    }
 
@@ -4087,8 +4091,8 @@ void Bot::updateHearing () {
 
    // did the bot hear someone ?
    if (hearedEnemy != nullptr && util.isPlayer (hearedEnemy)) {
-      // change to best weapon if heard something
-      if (m_shootTime < game.time () - 5.0f && isOnFloor () && m_currentWeapon != Weapon::C4 && m_currentWeapon != Weapon::Explosive && m_currentWeapon != Weapon::Smoke && m_currentWeapon != Weapon::Flashbang && !isKnifeMode ()) {
+      // change to best weapon if heard something (never interrupt C4 escape knife sprint)
+      if (getCurrentTaskId () != Task::EscapeFromBomb && m_shootTime < game.time () - 5.0f && isOnFloor () && m_currentWeapon != Weapon::C4 && m_currentWeapon != Weapon::Explosive && m_currentWeapon != Weapon::Smoke && m_currentWeapon != Weapon::Flashbang && !isKnifeMode ()) {
          selectBestWeapon ();
       }
 

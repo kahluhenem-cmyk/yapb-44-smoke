@@ -79,14 +79,31 @@ void Bot::normal_ () {
       completeTask ();
       m_prevGoalIndex = kInvalidNodeIndex;
 
-      // if terrorist arrived at a bombsite defend spot while C4 is ticking (> 6s left), hold guard
+      // if terrorist arrived near the planted C4 (> 6s left), hold guard from a strategic spot (never standing on top of the C4)
       if (game.mapIs (MapFlags::Demolition) && bots.isBombPlanted () && m_team == Team::Terrorist && !isOutOfBombTimer () && !graph.getBombOrigin ().empty () && graph.exists (m_currentNodeIndex) && graph[m_currentNodeIndex].origin.distanceSq (graph.getBombOrigin ()) <= cr::sqrf (1024.0f)) {
+         const auto &bombOrigin = graph.getBombOrigin ();
          const float guardUntil = bots.getTimeBombPlanted () + cr::max (mp_c4timer.float_ () - 6.0f, 0.0f);
 
          if (guardUntil > game.time ()) {
             m_defendedBomb = true;
-            startTask (Task::Camp, TaskPri::Camp, kInvalidNodeIndex, guardUntil, true);
-            selectCampButtons (m_currentNodeIndex);
+
+            if (pev->origin.distanceSq2d (bombOrigin) < cr::sqrf (170.0f)) {
+               const int defendNode = findDefendNode (bombOrigin);
+
+               startTask (Task::Camp, TaskPri::Camp, kInvalidNodeIndex, guardUntil, true);
+
+               if (graph.exists (defendNode) && defendNode != m_currentNodeIndex) {
+                  startTask (Task::MoveToPosition, TaskPri::MoveToPosition, defendNode, guardUntil, true);
+                  selectCampButtons (defendNode);
+               }
+               else {
+                  selectCampButtons (m_currentNodeIndex);
+               }
+            }
+            else {
+               startTask (Task::Camp, TaskPri::Camp, kInvalidNodeIndex, guardUntil, true);
+               selectCampButtons (m_currentNodeIndex);
+            }
             return;
          }
       }
@@ -624,62 +641,196 @@ void Bot::camp_ () {
 
    findValidNode ();
 
-   // random camp dir, or prediction (fixed null check and keep crosshair at head height)
-   auto useRandomCampDirOrPredictEnemy = [&] () {
-      if (!game.isNullEntity (m_lastEnemy) && !m_lastEnemyOrigin.empty ()) {
-         auto pathLength = 0;
-         auto lastEnemyNearestIndex = findAimingNode (m_lastEnemyOrigin, pathLength);
+   // never stand right on top of the planted C4 while guarding it: reposition to a strategic cover spot
+   if (guardingPlantedBomb && m_team == Team::Terrorist && !graph.getBombOrigin ().empty () && pev->origin.distanceSq2d (graph.getBombOrigin ()) < cr::sqrf (160.0f)) {
+      const int defendNode = findDefendNode (graph.getBombOrigin ());
 
-         if (pathLength > 1 && graph.exists (lastEnemyNearestIndex)) {
-            m_lookAtSafe = graph[lastEnemyNearestIndex].origin + pev->view_ofs;
-            return;
-         }
+      if (graph.exists (defendNode) && defendNode != m_currentNodeIndex && graph[defendNode].origin.distanceSq2d (graph.getBombOrigin ()) >= cr::sqrf (160.0f)) {
+         startTask (Task::MoveToPosition, TaskPri::MoveToPosition, defendNode, getTask ()->time, true);
+         selectCampButtons (defendNode);
+         return;
       }
+   }
 
-      if (guardingPlantedBomb && !graph.getBombOrigin ().empty () && rg.chance (60)) {
-         m_lookAtSafe = graph.getBombOrigin () + pev->view_ofs;
+   const Vector eyes = getEyesPos ();
+
+   // strictly reject points that are behind walls/crates, underfoot, or staring down at the floor/C4
+   auto isValidCampLookPoint = [&] (const Vector &target) -> bool {
+      if (target.empty ()) {
+         return false;
       }
-      else {
-         m_lookAtSafe = graph[getRandomCampDir ()].origin + pev->view_ofs;
+      const float distSq2d = eyes.distanceSq2d (target);
+
+      if (distSq2d < cr::sqrf (150.0f)) {
+         return false;
       }
+      const float dist2d = cr::sqrtf (distSq2d);
+
+      if (cr::abs (target.z - eyes.z) > dist2d * 0.60f) {
+         return false;
+      }
+      TraceResult tr {};
+      game.testLine (eyes, target, TraceIgnore::Monsters, ent (), &tr);
+
+      const float clearDist = tr.flFraction * eyes.distance (target);
+      return tr.flFraction >= 0.85f || clearDist >= 220.0f;
    };
 
+   // if current look target is empty, blocked by a wall/box, or pointing down at feet/C4, pick a new angle immediately
+   if (!isValidCampLookPoint (m_lookAtSafe)) {
+      m_nextCampDirTime = 0.0f;
+   }
+
    if (m_nextCampDirTime < game.time ()) {
-      m_nextCampDirTime = game.time () + (guardingPlantedBomb ? rg.get (3.5f, 6.5f) : rg.get (2.5f, 5.5f));
+      m_nextCampDirTime = game.time () + (guardingPlantedBomb ? rg.get (3.2f, 5.8f) : rg.get (2.5f, 5.0f));
 
-      if (m_pathFlags & NodeFlag::Camp) {
-         Vector dest;
+      constexpr int kMaxLookCandidates = 8;
+      Vector candidates[kMaxLookCandidates] {};
+      float candidateYaws[kMaxLookCandidates] {};
+      int numCandidates = 0;
 
-         // switch from 1 direction to the other
-         if (m_campDirection < 1) {
-            dest = m_path->start;
-            m_campDirection ^= 1;
+      auto addCandidate = [&] (Vector pt) {
+         if (numCandidates >= kMaxLookCandidates || pt.empty ()) {
+            return;
          }
-         else {
-            dest = m_path->end;
-            m_campDirection ^= 1;
+
+         // keep crosshair disciplined at head height on flat/gentle angles
+         if (cr::abs (pt.z - eyes.z) < 42.0f) {
+            pt.z = eyes.z;
          }
-         dest.z = 0.0f;
 
-         // check if after the conversion camp start and camp end are broken, and bot will look into the wall
-         TraceResult tr {};
-
-         // and use real angles to check it
-         auto to = m_pathOrigin + dest.forward () * 500.0f;
-
-         // let's check the destination
-         game.testLine (getEyesPos (), to, TraceIgnore::Monsters, ent (), &tr);
-
-         // we're probably facing the wall, so ignore the flags provided by graph, and use our own
-         if (tr.flFraction < 0.5f) {
-            useRandomCampDirOrPredictEnemy ();
+         if (!isValidCampLookPoint (pt)) {
+            return;
          }
-         else {
-            m_lookAtSafe = to;
+         const float yaw = (pt - eyes).yaw ();
+
+         for (int i = 0; i < numCandidates; ++i) {
+            if (cr::abs (cr::anglesDifference (yaw, candidateYaws[i])) < 18.0f) {
+               return;
+            }
+         }
+         candidates[numCandidates] = pt;
+         candidateYaws[numCandidates] = yaw;
+         ++numCandidates;
+      };
+
+      // 1. Exact choke point along the route from the last known enemy position
+      if (!game.isNullEntity (m_lastEnemy) && !m_lastEnemyOrigin.empty ()) {
+         int pathLength = 0;
+         const int aimIdx = findAimingNode (m_lastEnemyOrigin, pathLength);
+
+         if (pathLength > 1 && graph.exists (aimIdx)) {
+            addCandidate (graph[aimIdx].origin + Vector (0.0f, 0.0f, 28.0f));
          }
       }
-      else {
-         useRandomCampDirOrPredictEnemy ();
+
+      // 2. Strategic enemy approach choke points (doors, tunnels, ramps, holes leading from enemy spawn & other site)
+      const IntArray &enemySpawns = (m_team == Team::Terrorist) ? graph.m_ctPoints : graph.m_terrorPoints;
+
+      if (!enemySpawns.empty ()) {
+         const int totalSpawns = enemySpawns.length <int> ();
+         const int step = cr::max (1, totalSpawns / 5);
+
+         for (int i = 0; i < totalSpawns && numCandidates < 5; i += step) {
+            const int spIdx = enemySpawns[i];
+
+            if (!graph.exists (spIdx)) {
+               continue;
+            }
+            int pathLength = 0;
+            const int aimIdx = findAimingNode (graph[spIdx].origin, pathLength);
+
+            if (pathLength > 1 && graph.exists (aimIdx)) {
+               addCandidate (graph[aimIdx].origin + Vector (0.0f, 0.0f, 28.0f));
+            }
+         }
+      }
+
+      if (guardingPlantedBomb && !graph.m_goalPoints.empty ()) {
+         const auto &bombOrigin = graph.getBombOrigin ();
+         const int totalGoals = graph.m_goalPoints.length <int> ();
+
+         for (int i = 0; i < totalGoals && numCandidates < 6; ++i) {
+            const int gIdx = graph.m_goalPoints[i];
+
+            if (!graph.exists (gIdx) || (!bombOrigin.empty () && graph[gIdx].origin.distanceSq2d (bombOrigin) < cr::sqrf (500.0f))) {
+               continue;
+            }
+            int pathLength = 0;
+            const int aimIdx = findAimingNode (graph[gIdx].origin, pathLength);
+
+            if (pathLength > 1 && graph.exists (aimIdx)) {
+               addCandidate (graph[aimIdx].origin + Vector (0.0f, 0.0f, 28.0f));
+            }
+         }
+      }
+
+      // 3. Graph camp-node look directions (only if truly open and leveled to eye height)
+      if (m_pathFlags & NodeFlag::Camp) {
+         Vector dir1 = m_path->start;
+         Vector dir2 = m_path->end;
+         dir1.z = 0.0f;
+         dir2.z = 0.0f;
+
+         addCandidate (eyes + dir1.forward () * 500.0f);
+         addCandidate (eyes + dir2.forward () * 500.0f);
+      }
+
+      // 4. Secondary check toward a defuser's head height over the C4 (ONLY when far enough, never staring down at C4)
+      if (guardingPlantedBomb && !graph.getBombOrigin ().empty () && pev->origin.distanceSq2d (graph.getBombOrigin ()) >= cr::sqrf (220.0f)) {
+         if (numCandidates == 0 || rg.chance (30)) {
+            addCandidate (graph.getBombOrigin () + Vector (0.0f, 0.0f, 44.0f));
+         }
+      }
+
+      // 5. Fallback to a raycast-verified high-visibility graph node
+      if (numCandidates < 2) {
+         const int randNode = getRandomCampDir ();
+
+         if (graph.exists (randNode) && randNode != m_currentNodeIndex) {
+            addCandidate (graph[randNode].origin + Vector (0.0f, 0.0f, 28.0f));
+         }
+      }
+
+      // 6. 360-degree open-corridor raycast fallback (guarantees the bot NEVER stares into a wall)
+      if (numCandidates == 0) {
+         constexpr float kScanDist = 650.0f;
+         Vector bestOpenPoint {};
+         float bestOpenDist = 0.0f;
+
+         for (int i = 0; i < 16; ++i) {
+            const float yaw = cr::wrapAngle (-180.0f + static_cast <float> (i) * 22.5f);
+            const Vector rayDir = Vector (0.0f, yaw, 0.0f).forward ();
+            const Vector rayEnd = eyes + rayDir * kScanDist;
+            TraceResult tr {};
+
+            game.testLine (eyes, rayEnd, TraceIgnore::Monsters, ent (), &tr);
+            const float openDist = tr.flFraction * kScanDist;
+
+            if (openDist >= 220.0f) {
+               addCandidate (eyes + rayDir * cr::min (openDist * 0.85f, 480.0f));
+            }
+
+            if (openDist > bestOpenDist) {
+               bestOpenDist = openDist;
+               bestOpenPoint = eyes + rayDir * cr::max (openDist * 0.85f, 64.0f);
+            }
+         }
+
+         if (numCandidates == 0 && !bestOpenPoint.empty ()) {
+            m_lookAtSafe = bestOpenPoint;
+         }
+      }
+
+      if (numCandidates > 0) {
+         const float curYaw = m_lookAtSafe.empty () ? pev->v_angle.y : (m_lookAtSafe - eyes).yaw ();
+         int pick = rg.get (0, numCandidates - 1);
+
+         // smoothly rotate between distinct real doorways/angles when watching multiple entrances
+         if (numCandidates > 1 && cr::abs (cr::anglesDifference (candidateYaws[pick], curYaw)) < 20.0f) {
+            pick = (pick + 1) % numCandidates;
+         }
+         m_lookAtSafe = candidates[pick];
       }
    }
    // press remembered crouch button
@@ -1429,18 +1580,37 @@ void Bot::escapeFromBomb_ () {
       pev->button |= IN_ATTACK2;
    }
 
-   // fight back with firearm if an enemy is in sight while escaping; otherwise pull knife to sprint faster
+   // cancel any pending reload so checkReload () never fights the knife switch during escape
+   m_isReloading = false;
+   m_reloadState = Reload::None;
+
+   static float s_escapeSwitchTime[kGameMaxPlayers] {};
+   const int escSlot = cr::clamp (index (), 0, kGameMaxPlayers - 1);
+
+   if (s_escapeSwitchTime[escSlot] > game.time () + 2.0f) {
+      s_escapeSwitchTime[escSlot] = 0.0f;
+   }
+
+   // fight back with firearm if an enemy is in sight (or once safely stopped waiting for detonation);
+   // only pull knife while actively sprinting away with no enemy in sight, with a short cooldown to prevent switch spam
    const bool seeingEnemyNow = (m_states & Sense::SeeingEnemy) && !game.isNullEntity (m_enemy);
+   const bool reachedSafeSpot = !cr::fzero (getTask ()->time);
 
    if (seeingEnemyNow) {
       m_aimFlags |= AimFlags::Enemy;
-
-      if (!isJasonMode () && usesKnife () && hasAnyWeapons () && !m_isUsingGrenade) {
-         selectBestWeapon ();
-      }
    }
-   else if (!usesKnife () && !m_isUsingGrenade) {
-      selectWeaponById (Weapon::Knife);
+
+   if (s_escapeSwitchTime[escSlot] <= game.time () && !m_isUsingGrenade) {
+      if (seeingEnemyNow || reachedSafeSpot) {
+         if (!isJasonMode () && usesKnife () && hasAnyWeapons ()) {
+            selectBestWeapon ();
+            s_escapeSwitchTime[escSlot] = game.time () + 0.40f;
+         }
+      }
+      else if (!usesKnife ()) {
+         selectWeaponById (Weapon::Knife);
+         s_escapeSwitchTime[escSlot] = game.time () + 0.40f;
+      }
    }
 
    // already reached safe spot (or farthest available node): wait here until bomb explodes

@@ -487,7 +487,8 @@ bool Bot::lookupEnemies () {
         && game.isNullEntity (m_enemy)
         && getCurrentTaskId () != Task::ShootBreakable
         && getCurrentTaskId () != Task::PlantBomb
-        && getCurrentTaskId () != Task::DefuseBomb) || bots.isRoundOver ()) {
+        && getCurrentTaskId () != Task::DefuseBomb
+        && getCurrentTaskId () != Task::EscapeFromBomb) || bots.isRoundOver ()) {
 
       if (!m_reloadState) {
          m_reloadState = Reload::Primary;
@@ -2261,10 +2262,11 @@ void Bot::checkReload () {
    const auto tid = getCurrentTaskId ();
 
    // we're should not reload, while doing next tasks
-   const bool uninterruptibleTask = (tid == Task::PlantBomb || tid == Task::DefuseBomb || tid == Task::PickupItem || tid == Task::ThrowExplosive || tid == Task::ThrowFlashbang || tid == Task::ThrowSmoke);
+   const bool uninterruptibleTask = (tid == Task::PlantBomb || tid == Task::DefuseBomb || tid == Task::PickupItem || tid == Task::EscapeFromBomb || tid == Task::ThrowExplosive || tid == Task::ThrowFlashbang || tid == Task::ThrowSmoke);
 
    // do not check for reload
    if (uninterruptibleTask || m_isUsingGrenade || usesKnife ()) {
+      m_isReloading = false;
       m_reloadState = Reload::None;
       return;
    }
@@ -2469,7 +2471,7 @@ void Bot::checkGrenadesThrow () {
    const auto tid = getCurrentTaskId ();
 
    // do not check cancel if we have grenade in out hands
-   const bool preventibleTasks = tid == Task::PlantBomb || tid == Task::DefuseBomb;
+   const bool preventibleTasks = tid == Task::PlantBomb || tid == Task::DefuseBomb || tid == Task::EscapeFromBomb;
    const bool isGrenadeMode = isGrenadeWar ();
 
    auto clearThrowStates = [] (uint32_t &states) {
