@@ -11,8 +11,6 @@ ConVar cv_max_nodes_for_predict ("max_nodes_for_predict", "25", "Maximum number 
 ConVar cv_whose_your_daddy ("whose_your_daddy", "0", "Enables or disables extra hard difficulty for bots.");
 ConVar cv_human_aim ("human_aim", "1", "Enables competitive human-like camera rotation, active corner scanning, and camera-relative movement.");
 
-float g_humanAirYawOffset[kGameMaxPlayers] {};
-
 namespace {
    struct HumanAimState {
       Vector scanTarget {};
@@ -546,13 +544,6 @@ void Bot::updateLookAngles () {
    const bool isCombatAim = ((m_aimFlags & (AimFlags::Enemy | AimFlags::LastEnemy | AimFlags::Grenade)) != 0) || m_wantsToFire;
    const bool isHoldingPixel = !isCombatAim && ((m_aimFlags & AimFlags::Camp) != 0);
    const bool isWydCombat = (m_difficulty == Difficulty::Expert) && ((m_aimFlags & AimFlags::Enemy) != 0) && (m_wantsToFire || usesSniper ()) && hasWhoseYourDaddy ();
-
-   // subtle human mouse curve into air-strafe direction while jumping in navigation
-   const int aimSlot = cr::clamp (index (), 0, kGameMaxPlayers - 1);
-
-   if (!isCombatAim && !isOnFloor () && !isOnLadder () && !isInWater () && !cr::fzero (g_humanAirYawOffset[aimSlot])) {
-      direction.y = cr::wrapAngle (direction.y + g_humanAirYawOffset[aimSlot]);
-   }
 
    // smooth natural sweeps while navigating; fast competitive mouse flicks strictly in combat
    float yawStiffness = 155.0f;

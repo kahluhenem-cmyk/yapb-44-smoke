@@ -8,15 +8,9 @@
 #include <yapb.h>
 
 extern ConVar cv_human_aim;
-extern float g_humanAirYawOffset[kGameMaxPlayers];
 
 namespace {
    struct HumanLocomotionState {
-      float nextHopTime = 0.0f;
-      float airStrafeUntil = 0.0f;
-      int airStrafeDir = 1;
-      int bhopChain = 0;
-
       float duckTapUntil = 0.0f;
       float nextDuckTapTime = 0.0f;
 
@@ -2297,8 +2291,8 @@ bool Bot::isEnemyThreat () {
       return false;
    }
 
-   // if bot is camping, he should be firing anyway and not leaving his position
-   if (getCurrentTaskId () == Task::Camp) {
+   // if bot is camping, stay put unless in knife/Jason mode or enemy is right in his face
+   if (getCurrentTaskId () == Task::Camp && !isKnifeMode () && m_enemy->v.origin.distanceSq (pev->origin) > cr::sqrf (160.0f)) {
       return false;
    }
 
@@ -3282,9 +3276,8 @@ void Bot::logic () {
 
    ensureEntitiesClear ();
 
-   // human CS 1.6 locomotion & camera-relative movement
+   // human CS 1.6 locomotion & camera-relative movement (no unnecessary random jumping)
    const int moveSlot = cr::clamp (index (), 0, kGameMaxPlayers - 1);
-   g_humanAirYawOffset[moveSlot] = 0.0f;
 
    if (cv_human_aim.bool_ () && !isOnLadder () && !isInWater ()) {
       auto &hmove = g_humanMove[moveSlot];
@@ -3317,8 +3310,6 @@ void Bot::logic () {
       }
 
       if (moveTid == Task::Attack && !game.isNullEntity (m_enemy)) {
-         hmove.bhopChain = 0;
-         hmove.airStrafeUntil = 0.0f;
          hmove.duckTapUntil = 0.0f;
          m_moveAngles = Vector (0.0f, pev->v_angle.y, 0.0f);
       }
@@ -3352,82 +3343,17 @@ void Bot::logic () {
             }
          }
 
-         // 2. Authentic CS 1.6 strafe-jump / mini bunny-hop skips in open clear corridors
-         if (openSafeNav && !m_isReloading && m_moveSpeed > 180.0f) {
-            if (isOnFloor ()) {
-               const bool wantChainHop = (hmove.bhopChain > 0 && hmove.airStrafeUntil > game.time () - 0.15f);
-               const bool wantFreshHop = (hmove.nextHopTime < game.time () && m_jumpTime + 1.8f < game.time () && hmove.duckTapUntil < game.time ());
-
-               if (wantChainHop || wantFreshHop) {
-                  TraceResult trUp {}, trFwd {};
-                  const Vector eyes = getEyesPos ();
-
-                  game.testLine (eyes, eyes + Vector (0.0f, 0.0f, 72.0f), TraceIgnore::Monsters, ent (), &trUp);
-                  game.testLine (pev->origin, pev->origin + dirNormal * 160.0f, TraceIgnore::Monsters, ent (), &trFwd);
-
-                  if (trUp.flFraction >= 1.0f && trFwd.flFraction >= 1.0f && !isDeadlyMove (pev->origin + dirNormal * 140.0f)) {
-                     const bool wallL = checkWallOnLeft ();
-                     const bool wallR = checkWallOnRight ();
-
-                     if (!wallL || !wallR) {
-                        if (wantChainHop) {
-                           hmove.airStrafeDir = -hmove.airStrafeDir;
-                           if ((hmove.airStrafeDir < 0 && wallL) || (hmove.airStrafeDir > 0 && wallR)) {
-                              hmove.airStrafeDir = -hmove.airStrafeDir;
-                           }
-                           --hmove.bhopChain;
-                        }
-                        else {
-                           if (wallL) {
-                              hmove.airStrafeDir = 1;
-                           }
-                           else if (wallR) {
-                              hmove.airStrafeDir = -1;
-                           }
-                           else {
-                              hmove.airStrafeDir = rg.chance (50) ? 1 : -1;
-                           }
-                           hmove.bhopChain = rg.chance (35) ? 1 : 0;
-                           hmove.nextHopTime = game.time () + rg.get (2.8f, 5.4f);
-                        }
-                        pev->button |= IN_JUMP;
-                        hmove.airStrafeUntil = game.time () + 0.65f;
-                     }
-                     else {
-                        hmove.bhopChain = 0;
-                        hmove.nextHopTime = game.time () + rg.get (1.5f, 3.0f);
-                     }
-                  }
-                  else {
-                     hmove.bhopChain = 0;
-                     if (wantFreshHop) {
-                        hmove.nextHopTime = game.time () + rg.get (1.2f, 2.4f);
-                     }
-                  }
-               }
-            }
-            else if (hmove.airStrafeUntil > game.time ()) {
-               // mid-air CS 1.6 strafe + synchronized camera curve
-               m_strafeSpeed = static_cast <float> (hmove.airStrafeDir) * pev->maxspeed * 0.85f;
-               g_humanAirYawOffset[moveSlot] = -static_cast <float> (hmove.airStrafeDir) * 14.0f;
-            }
-         }
-         else if (!isOnFloor () && hmove.airStrafeUntil > game.time ()) {
-            hmove.airStrafeUntil = 0.0f;
-            hmove.bhopChain = 0;
-         }
-
-         // 3. Classic CS 1.6 quick duck-tap (scroll-duck / russian-walk cadence) on flat runs
+         // 2. Occasional subtle CS 1.6 duck-tap on long flat rotations (no bunny-hop spam)
          if (openSafeNav && isOnFloor () && !(pev->button & IN_JUMP) && m_moveSpeed > 180.0f) {
             if (hmove.duckTapUntil > game.time ()) {
                pev->button |= IN_DUCK;
             }
             else if (hmove.nextDuckTapTime < game.time ()) {
-               if (rg.chance (55)) {
-                  hmove.duckTapUntil = game.time () + rg.get (0.07f, 0.11f);
+               if (rg.chance (20)) {
+                  hmove.duckTapUntil = game.time () + rg.get (0.06f, 0.09f);
                   pev->button |= IN_DUCK;
                }
-               hmove.nextDuckTapTime = game.time () + rg.get (2.0f, 4.2f);
+               hmove.nextDuckTapTime = game.time () + rg.get (6.0f, 11.0f);
             }
          }
 

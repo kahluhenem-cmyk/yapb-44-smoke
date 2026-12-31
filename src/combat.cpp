@@ -240,12 +240,17 @@ bool Bot::seesEnemy (edict_t *player) {
       return false;
    }
    bool ignoreFieldOfView = false;
+   const float closeDistSq = player->v.origin.distanceSq (pev->origin);
+   const bool pointBlank = closeDistSq <= cr::sqrf (isJasonMode () ? 128.0f : 80.0f);
 
-   if (hasWhoseYourDaddy () && util.isPlayer (pev->dmg_inflictor) && game.getTeam (pev->dmg_inflictor) != m_team) {
+   if (pointBlank || (hasWhoseYourDaddy () && util.isPlayer (pev->dmg_inflictor) && game.getTeam (pev->dmg_inflictor) != m_team)) {
       ignoreFieldOfView = true;
    }
 
-   if ((ignoreFieldOfView || isInViewCone (player->v.origin)) && frustum.check (m_viewFrustum, player) && !isBehindSmokeClouds (player->v.origin) && checkBodyParts (player)) {
+   // at point-blank (or when damaged with WYD), skip frustum near-plane culling so glued bots never lose sight of each other
+   const bool inFrustum = ignoreFieldOfView || frustum.check (m_viewFrustum, player);
+
+   if ((ignoreFieldOfView || isInViewCone (player->v.origin)) && inFrustum && !isBehindSmokeClouds (player->v.origin) && checkBodyParts (player)) {
       m_seeEnemyTime = game.time ();
       m_lastEnemy = player;
       m_lastEnemyOrigin = m_enemyOrigin;
@@ -394,7 +399,13 @@ bool Bot::lookupEnemies () {
          }
          m_targetEntity = nullptr; // stop following when we see an enemy...
 
-         if (hasWhoseYourDaddy ()) {
+         const bool sameRecentEnemy = (newEnemy == m_lastEnemy && m_seeEnemyTime + 1.5f > game.time ());
+         const bool knifePointBlank = isKnifeMode () && newEnemy->v.origin.distanceSq (pev->origin) <= cr::sqrf (128.0f);
+
+         if (sameRecentEnemy || knifePointBlank) {
+            m_enemySurpriseTime = 0.0f;
+         }
+         else if (hasWhoseYourDaddy ()) {
             m_enemySurpriseTime = game.time () + m_actualReactionTime * 0.5f;
          }
          else {
@@ -966,14 +977,33 @@ void Bot::selectWeapons (float distance, int index, int id, int choosen) {
    // need to care for burst fire?
    if (distance < kSprayDistance || m_blindTime > game.time () || usesKnife ()) {
       if (id == Weapon::Knife) {
-         if (distance < 64.0f) {
-            const auto primaryAttackChance = (m_oldButtons & IN_ATTACK2) ? 80 : 40;
+         const Vector eyes = getEyesPos ();
+         float knifeDist2d = m_lookAt.distance2d (eyes);
+         float knifeDeltaZ = cr::abs (m_lookAt.z - eyes.z);
 
-            if (rg.chance (primaryAttackChance) || hasShield ()) {
-               pev->button |= IN_ATTACK; // use primary attack
+         if (!game.isNullEntity (m_enemy)) {
+            knifeDist2d = cr::min (knifeDist2d, m_enemy->v.origin.distance2d (pev->origin));
+            knifeDeltaZ = cr::min (knifeDeltaZ, cr::abs (m_enemy->v.origin.z - pev->origin.z));
+         }
+
+         if ((distance < 78.0f || knifeDist2d < 76.0f) && knifeDeltaZ <= 56.0f) {
+            // CS 1.6 right-click stab has shorter reach (32u surface ~ 54u center) and 1.1s recovery on miss;
+            // only use stab when truly inside stab reach and enemy isn't already low HP
+            const bool enemyLowHp = !game.isNullEntity (m_enemy) && m_enemy->v.health <= 35.0f;
+            const bool inStabReach = (knifeDist2d < 56.0f && distance < 60.0f);
+
+            if (hasShield () || !inStabReach || enemyLowHp) {
+               pev->button |= IN_ATTACK; // fast slash with longer reach (48u surface)
             }
             else {
-               pev->button |= IN_ATTACK2; // use secondary attack
+               const auto primaryAttackChance = (m_oldButtons & IN_ATTACK2) ? 70 : 35;
+
+               if (rg.chance (primaryAttackChance)) {
+                  pev->button |= IN_ATTACK; // use primary attack
+               }
+               else {
+                  pev->button |= IN_ATTACK2; // use secondary heavy stab
+               }
             }
          }
       }
@@ -1153,17 +1183,21 @@ void Bot::focusEnemy () {
    // aim for the head and/or body
    m_lookAt = getEnemyBodyOffset ();
 
-   if (m_enemySurpriseTime > game.time ()) {
+   const float distanceSq = m_lookAt.distanceSq2d (getEyesPos ()); // how far away is the enemy scum?
+   const float bodyDistSq = m_enemy->v.origin.distanceSq2d (pev->origin);
+   const float minDistSq = cr::min (distanceSq, bodyDistSq);
+
+   // never freeze in surprise delay when already glued face-to-face in knife mode
+   if (m_enemySurpriseTime > game.time () && !(isKnifeMode () && minDistSq < cr::sqrf (96.0f))) {
       return;
    }
-   const float distanceSq = m_lookAt.distanceSq2d (getEyesPos ()); // how far away is the enemy scum?
 
-   if (distanceSq < cr::sqrf (128.0f) && !usesSniper ()) {
-      if (usesKnife ()) {
-         if (distanceSq < cr::sqrf (72.0f)) {
+   if (minDistSq < cr::sqrf (128.0f) && !usesSniper ()) {
+      if (isKnifeMode () || usesKnife ()) {
+         if (minDistSq < cr::sqrf (82.0f)) {
             m_wantsToFire = true;
          }
-         else if (distanceSq > cr::sqrf (90.0f)) {
+         else if (minDistSq > cr::sqrf (96.0f)) {
             m_wantsToFire = false;
          }
       }
@@ -1334,8 +1368,10 @@ void Bot::attackMovement () {
       m_moveSpeed = -pev->maxspeed;
    }
 
-   if (usesKnife () && isInViewCone (m_enemy->v.origin)) {
+   // in knife/Jason mode never freeze in Fight::Stay even in narrow spots or if target steps beside us
+   if (isKnifeMode () || usesKnife ()) {
       m_fightStyle = Fight::Strafe;
+      m_moveSpeed = (m_enemy->v.origin.distanceSq2d (pev->origin) > cr::sqrf (40.0f)) ? pev->maxspeed : 0.0f;
    }
 
    if (m_fightStyle == Fight::Strafe) {
@@ -1481,8 +1517,8 @@ void Bot::attackMovement () {
          }
       }
 
-      // keep combat jumps occasional and realistic
-      if (m_difficulty >= Difficulty::Normal && m_jumpTime + 7.5f < game.time () && isOnFloor () && rg.get (0, 1000) < (m_isReloading ? 4 : 1) && pev->velocity.length2d () > 150.0f && !usesSniper () && !(usesRifle () && distance > kSprayDistance)) {
+      // avoid unnecessary jumping during gunfights unless human_aim is disabled
+      if (!cv_human_aim.bool_ () && m_difficulty >= Difficulty::Normal && m_jumpTime + 7.5f < game.time () && isOnFloor () && rg.get (0, 1000) < (m_isReloading ? 4 : 1) && pev->velocity.length2d () > 150.0f && !usesSniper () && !(usesRifle () && distance > kSprayDistance)) {
          pev->button |= IN_JUMP;
       }
    }
@@ -1504,8 +1540,14 @@ void Bot::attackMovement () {
    }
 
    if (m_difficulty >= Difficulty::Normal && isOnFloor () && m_duckTime < game.time ()) {
-      if (distance < 768.0f) {
-         if (m_jumpTime + 7.5f < game.time () && !usesSniper () && !usesRifle () && rg.get (0, 1000) < 2 && pev->velocity.length2d () > 150.0f && isInViewCone (m_enemy->v.origin)) {
+      if (usesKnife () && isJasonMode ()) {
+         // occasional lunge jump toward enemy during Jason Mode knife duels (same floor, safe range to avoid head-stacking)
+         if (m_jumpTime + 3.0f < game.time () && distance > 75.0f && distance < 220.0f && cr::abs (m_enemy->v.origin.z - pev->origin.z) <= 36.0f && pev->velocity.length2d () > 140.0f && isInViewCone (m_enemy->v.origin) && rg.get (0, 1000) < 8) {
+            pev->button |= IN_JUMP;
+         }
+      }
+      else if (distance < 768.0f) {
+         if (!cv_human_aim.bool_ () && m_jumpTime + 7.5f < game.time () && !usesSniper () && !usesRifle () && rg.get (0, 1000) < 2 && pev->velocity.length2d () > 150.0f && isInViewCone (m_enemy->v.origin)) {
             pev->button |= IN_JUMP;
          }
       }
@@ -2044,6 +2086,8 @@ void Bot::updateProximityJasonMode () {
          if (tid != Task::PlantBomb && tid != Task::DefuseBomb) {
             m_isReloading = false;
             m_reloadState = Reload::None;
+            m_firePause = 0.0f;
+            m_shootTime = game.time ();
 
             selectWeaponById (Weapon::Knife);
          }
