@@ -7,6 +7,19 @@
 
 #include <yapb.h>
 
+extern ConVar cv_human_aim;
+
+namespace {
+   struct HumanCombatState {
+      float stopUntil = 0.0f;
+      float crouchUntil = 0.0f;
+      float nextCrouchTime = 0.0f;
+      float resetTime = 0.0f;
+   };
+
+   HumanCombatState g_humanCombat[kGameMaxPlayers] {};
+}
+
 ConVar cv_shoots_thru_walls ("shoots_thru_walls", "2", "Specifies whether bots able to fire at enemies behind the wall, if they hearing or suspecting them.", true, 0.0f, 3.0f);
 ConVar cv_ignore_enemies ("ignore_enemies", "0", "Enables or disables searching world for enemies.");
 ConVar cv_check_enemy_rendering ("check_enemy_rendering", "0", "Enables or disables checking enemy rendering flags. Useful for some mods.");
@@ -1252,21 +1265,29 @@ void Bot::attackMovement () {
       }
    }
 
-   if (m_lastFightStyleCheck + 3.0f < game.time ()) {
+   const int combatSlot = cr::clamp (index (), 0, kGameMaxPlayers - 1);
+   auto &cstate = g_humanCombat[combatSlot];
+
+   if (cstate.resetTime > game.time () + 2.0f) {
+      cstate = {};
+   }
+   cstate.resetTime = game.time ();
+
+   if (m_lastFightStyleCheck + (cv_human_aim.bool_ () ? 1.2f : 3.0f) < game.time ()) {
       if (usesSniper ()) {
          m_fightStyle = Fight::Stay;
       }
       else if (usesRifle () || usesSubmachine () || usesHeavy ()) {
          const int rand = rg.get (1, 100);
 
-         if (distance < 768.0f) {
+         if (distance < (cv_human_aim.bool_ () ? 900.0f : 768.0f)) {
             m_fightStyle = Fight::Strafe;
          }
-         else if (distance < 1024.0f) {
+         else if (distance < 1200.0f) {
             if (isGroupOfEnemies (m_enemy->v.origin)) {
                m_fightStyle = Fight::Strafe;
             }
-            else if (rand < (usesSubmachine () ? 50 : 30)) {
+            else if (rand < (usesSubmachine () ? 60 : 45)) {
                m_fightStyle = Fight::Strafe;
             }
             else {
@@ -1292,8 +1313,8 @@ void Bot::attackMovement () {
          m_fightStyle = Fight::Stay;
       }
 
-      // do not try to strafe while ducking
-      if (isDucking () || isInNarrowPlace ()) {
+      // do not try to strafe while ducking (unless mid-spray crouch tap just expired)
+      if ((isDucking () && cstate.crouchUntil > game.time ()) || isInNarrowPlace ()) {
          m_fightStyle = Fight::Stay;
       }
       const auto pistolStrafeDistance = game.is (GameFlags::CSDM) ? kDoubleSprayDistance * 3.0f : kDoubleSprayDistance;
@@ -1320,19 +1341,20 @@ void Bot::attackMovement () {
          m_combatStrafeDir = (m_combatStrafeDir == Dodge::Left ? Dodge::Right : Dodge::Left);
       };
 
-      // shorter, human-like A/D counter-strafe rhythm depending on weapon class
+      // crisp human A/D counter-strafe rhythm depending on weapon class
       auto strafeUpdateTime = [&] () {
          if (usesKnife ()) {
-            return game.time () + rg.get (0.55f, 0.95f);
+            return game.time () + rg.get (0.45f, 0.80f);
          }
-         else if (usesRifle () || usesHeavy ()) {
-            return game.time () + rg.get (0.32f, 0.65f);
+         else if (usesRifle () || usesHeavy () || usesPistol ()) {
+            return game.time () + rg.get (0.22f, 0.46f);
          }
-         return game.time () + rg.get (0.40f, 0.80f);
+         return game.time () + rg.get (0.30f, 0.58f);
       };
 
-      // to start strafing, figure out if the target is on the left side or right side and weave naturally
+      // alternate A/D crisply with brief counter-strafe micro-stop on direction reversal
       if (m_strafeSetTime < game.time ()) {
+         const int prevDir = m_combatStrafeDir;
          const auto &dirToPoint = (pev->origin - m_enemy->v.origin).normalize2d_apx ();
          const auto &rightSide = m_enemy->v.v_angle.right ().normalize2d_apx ();
 
@@ -1343,10 +1365,14 @@ void Bot::attackMovement () {
             m_combatStrafeDir = Dodge::Left;
          }
 
-         if (rg.chance (55)) {
+         if (rg.chance (60)) {
             swapStrafeCombatDir ();
          }
          m_strafeSetTime = strafeUpdateTime ();
+
+         if (cv_human_aim.bool_ () && !usesKnife () && !m_isReloading && m_combatStrafeDir != prevDir && (usesRifle () || usesHeavy () || usesPistol ()) && distance > 240.0f && rg.chance (65)) {
+            cstate.stopUntil = game.time () + rg.get (0.10f, 0.16f);
+         }
       }
 
       const bool wallOnRight = checkWallOnRight ();
@@ -1387,10 +1413,10 @@ void Bot::attackMovement () {
       if (!usesKnife ()) {
          if (!isDucking () && !isInNarrowPlace () && !m_isReloading) {
             if (distance < 220.0f) {
-               m_moveSpeed = -pev->maxspeed * 0.45f;
+               m_moveSpeed = -pev->maxspeed * 0.55f;
             }
-            else if (distance > 520.0f && approach >= 50) {
-               m_moveSpeed = pev->maxspeed * 0.35f;
+            else if (distance > 540.0f && approach >= 50) {
+               m_moveSpeed = pev->maxspeed * 0.40f;
             }
             else {
                m_moveSpeed = 0.0f;
@@ -1400,9 +1426,26 @@ void Bot::attackMovement () {
             m_moveSpeed = 0.0f;
          }
 
-         // brief counter-strafe deceleration while firing rifle/heavy bursts beyond close spray range
-         if (!m_isReloading && (usesRifle () || usesHeavy ()) && distance > kSprayDistance && (m_oldButtons & IN_ATTACK) && m_firePause <= game.time ()) {
-            m_strafeSpeed *= 0.25f;
+         // brief counter-strafe stop for crisp accurate taps/bursts
+         if (cv_human_aim.bool_ () && !m_isReloading && cstate.stopUntil > game.time ()) {
+            m_strafeSpeed = 0.0f;
+            m_moveSpeed = 0.0f;
+         }
+
+         // human mid-spray crouch-tap (drop for 0.35-0.65s mid-duel, then stand back up and strafe)
+         if (cv_human_aim.bool_ () && !m_isReloading && !usesSniper () && isOnFloor () && !isInNarrowPlace () && distance > 180.0f && distance < 950.0f && ((m_oldButtons & IN_ATTACK) || m_wantsToFire)) {
+            if (cstate.crouchUntil > game.time ()) {
+               m_duckTime = cstate.crouchUntil;
+               m_strafeSpeed = 0.0f;
+               m_moveSpeed = 0.0f;
+            }
+            else if (cstate.nextCrouchTime < game.time () && rg.chance (45)) {
+               cstate.crouchUntil = game.time () + rg.get (0.35f, 0.65f);
+               cstate.nextCrouchTime = cstate.crouchUntil + rg.get (1.6f, 3.0f);
+               m_duckTime = cstate.crouchUntil;
+               m_strafeSpeed = 0.0f;
+               m_moveSpeed = 0.0f;
+            }
          }
       }
 

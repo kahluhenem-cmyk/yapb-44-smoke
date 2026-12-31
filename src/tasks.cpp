@@ -7,6 +7,8 @@
 
 #include <yapb.h>
 
+extern ConVar cv_human_aim;
+
 ConVar cv_walking_allowed ("walking_allowed", "1", "Specifies whether bots able to use 'shift' if they thinks that enemy is near.");
 ConVar cv_camping_allowed ("camping_allowed", "1", "Allows or disallows bots to camp. Doesn't affects bomb/hostage defending tasks.");
 
@@ -484,7 +486,7 @@ void Bot::attackEnemy_ () {
       ignoreCollision ();
       attackMovement ();
 
-      if (usesKnife () && !m_enemyOrigin.empty ()) {
+      if ((usesKnife () || cv_human_aim.bool_ ()) && !m_enemyOrigin.empty ()) {
          m_destOrigin = m_enemyOrigin;
       }
    }

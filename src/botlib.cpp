@@ -7,6 +7,8 @@
 
 #include <yapb.h>
 
+extern ConVar cv_human_aim;
+
 ConVar cv_debug ("debug", "0", "Enables or disables useful messages about bot states. Not required for end users.", true, 0.0f, 4.0f);
 ConVar cv_debug_goal ("debug_goal", "-1", "Forces all alive bots to build path and go to the specified here graph node.", true, -1.0f, kMaxNodes);
 ConVar cv_user_follow_percent ("user_follow_percent", "20", "Specifies the percent of bots, that can follow leader on each round start.", true, 0.0f, 100.0f);
@@ -3251,6 +3253,31 @@ void Bot::logic () {
    }
 
    ensureEntitiesClear ();
+
+   // human camera-relative movement:
+   // - in combat, align movement axes directly to pev->v_angle so A/D strafes are perpendicular to the enemy
+   // - in navigation, project wish velocity onto pev->v_angle so corner glances produce real W+A/W+D diagonal strafing
+   if (cv_human_aim.bool_ () && !isOnLadder () && !isInWater ()) {
+      const auto moveTid = getCurrentTaskId ();
+
+      if (moveTid == Task::Attack && !game.isNullEntity (m_enemy)) {
+         m_moveAngles = Vector (0.0f, pev->v_angle.y, 0.0f);
+      }
+      else if (!(m_pathFlags & NodeFlag::Ladder) && !(m_currentTravelFlags & PathFlag::Jump)) {
+         Vector moveFwd {}, moveRight {};
+         m_moveAngles.angleVectors (&moveFwd, &moveRight, nullptr);
+
+         const Vector wishWorld = moveFwd.get2d () * m_moveSpeed + moveRight.get2d () * m_strafeSpeed;
+
+         Vector viewFwd {}, viewRight {};
+         Vector (0.0f, pev->v_angle.y, 0.0f).angleVectors (&viewFwd, &viewRight, nullptr);
+
+         m_moveAngles = Vector (0.0f, pev->v_angle.y, 0.0f);
+         m_moveSpeed = wishWorld | viewFwd;
+         m_strafeSpeed = wishWorld | viewRight;
+      }
+   }
+
    translateInput ();
 
    // check if need to use parachute
@@ -3261,8 +3288,8 @@ void Bot::logic () {
       showDebugOverlay ();
    }
 
-   // save the previous speed (for checking if stuck)
-   m_prevSpeed = cr::abs (m_moveSpeed);
+   // save the previous speed (use 2D magnitude so diagonal camera-relative strafing never triggers false stuck)
+   m_prevSpeed = cr::sqrtf (cr::sqrf (m_moveSpeed) + cr::sqrf (m_strafeSpeed));
    m_prevVelocity = cr::abs (pev->velocity.length2d ());
    m_lastDamageType = -1; // reset damage
 }
