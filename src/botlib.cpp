@@ -8,6 +8,30 @@
 #include <yapb.h>
 
 extern ConVar cv_human_aim;
+extern float g_humanAirYawOffset[kGameMaxPlayers];
+
+namespace {
+   struct HumanLocomotionState {
+      float nextHopTime = 0.0f;
+      float airStrafeUntil = 0.0f;
+      int airStrafeDir = 1;
+      int bhopChain = 0;
+
+      float duckTapUntil = 0.0f;
+      float nextDuckTapTime = 0.0f;
+
+      float weaveUntil = 0.0f;
+      int weaveDir = 0;
+
+      float switchBackTime = 0.0f;
+      float nextQuickSwitchTime = 0.0f;
+      bool quickSwitched = false;
+
+      float resetTime = 0.0f;
+   };
+
+   HumanLocomotionState g_humanMove[kGameMaxPlayers] {};
+}
 
 ConVar cv_debug ("debug", "0", "Enables or disables useful messages about bot states. Not required for end users.", true, 0.0f, 4.0f);
 ConVar cv_debug_goal ("debug_goal", "-1", "Forces all alive bots to build path and go to the specified here graph node.", true, -1.0f, kMaxNodes);
@@ -3254,16 +3278,178 @@ void Bot::logic () {
 
    ensureEntitiesClear ();
 
-   // human camera-relative movement:
-   // - in combat, align movement axes directly to pev->v_angle so A/D strafes are perpendicular to the enemy
-   // - in navigation, project wish velocity onto pev->v_angle so corner glances produce real W+A/W+D diagonal strafing
+   // human CS 1.6 locomotion & camera-relative movement
+   const int moveSlot = cr::clamp (index (), 0, kGameMaxPlayers - 1);
+   g_humanAirYawOffset[moveSlot] = 0.0f;
+
    if (cv_human_aim.bool_ () && !isOnLadder () && !isInWater ()) {
+      auto &hmove = g_humanMove[moveSlot];
+
+      if (hmove.resetTime > game.time () + 2.0f) {
+         hmove = {};
+      }
+      hmove.resetTime = game.time ();
+
       const auto moveTid = getCurrentTaskId ();
 
+      // restore primary weapon promptly if bot quick-switched for rotation and danger/timer triggers
+      if (hmove.quickSwitched) {
+         const bool threatNow = !game.isNullEntity (m_enemy)
+            || (m_states & (Sense::SeeingEnemy | Sense::HearingEnemy | Sense::SuspectEnemy))
+            || (m_aimFlags & AimFlags::Danger)
+            || m_heardSoundTime + 2.5f >= game.time ()
+            || moveTid == Task::Attack
+            || moveTid == Task::PlantBomb
+            || moveTid == Task::DefuseBomb
+            || moveTid == Task::EscapeFromBomb;
+
+         if (threatNow || hmove.switchBackTime <= game.time ()) {
+            hmove.quickSwitched = false;
+
+            if (!isKnifeMode () && !m_isReloading && !m_isUsingGrenade && hasPrimaryWeapon () && moveTid != Task::PlantBomb && moveTid != Task::DefuseBomb && moveTid != Task::EscapeFromBomb) {
+               selectBestWeapon ();
+            }
+         }
+      }
+
       if (moveTid == Task::Attack && !game.isNullEntity (m_enemy)) {
+         hmove.bhopChain = 0;
+         hmove.airStrafeUntil = 0.0f;
+         hmove.duckTapUntil = 0.0f;
          m_moveAngles = Vector (0.0f, pev->v_angle.y, 0.0f);
       }
-      else if (!(m_pathFlags & NodeFlag::Ladder) && !(m_currentTravelFlags & PathFlag::Jump)) {
+      else if (!(m_pathFlags & (NodeFlag::Ladder | NodeFlag::Lift | NodeFlag::Crouch)) && !(m_currentTravelFlags & PathFlag::Jump)) {
+         const bool openSafeNav = (moveTid == Task::Normal || moveTid == Task::MoveToPosition || moveTid == Task::Hunt)
+            && m_moveToGoal
+            && !m_isStuck
+            && m_needAvoidGrenade == 0
+            && game.isNullEntity (m_enemy)
+            && !(m_states & Sense::SeeingEnemy)
+            && m_seeEnemyTime + 2.0f < game.time ()
+            && !isInNarrowPlace ()
+            && !(pev->button & IN_DUCK)
+            && m_duckTime < game.time ();
+
+         // 1. Safe CS 1.6 quick-switching (knife/pistol while rotating open lanes, primary back before corners/danger)
+         if (openSafeNav && moveTid == Task::Normal && !hmove.quickSwitched && hmove.nextQuickSwitchTime < game.time () && !isKnifeMode () && !m_isReloading && !m_isUsingGrenade && hasPrimaryWeapon () && m_moveSpeed > 180.0f && m_seeEnemyTime + 3.5f < game.time () && m_heardSoundTime + 3.0f < game.time () && !(m_states & (Sense::HearingEnemy | Sense::SuspectEnemy)) && !(m_aimFlags & AimFlags::Danger) && m_pathWalk.hasNext ()) {
+            if (rg.chance (45)) {
+               if (hasSecondaryWeapon () && rg.chance (30)) {
+                  selectSecondary ();
+               }
+               else {
+                  selectWeaponById (Weapon::Knife);
+               }
+               hmove.quickSwitched = true;
+               hmove.switchBackTime = game.time () + rg.get (1.3f, 2.5f);
+               hmove.nextQuickSwitchTime = hmove.switchBackTime + rg.get (4.5f, 8.5f);
+            }
+            else {
+               hmove.nextQuickSwitchTime = game.time () + rg.get (2.5f, 5.0f);
+            }
+         }
+
+         // 2. Authentic CS 1.6 strafe-jump / mini bunny-hop skips in open clear corridors
+         if (openSafeNav && !m_isReloading && m_moveSpeed > 180.0f) {
+            if (isOnFloor ()) {
+               const bool wantChainHop = (hmove.bhopChain > 0 && hmove.airStrafeUntil > game.time () - 0.15f);
+               const bool wantFreshHop = (hmove.nextHopTime < game.time () && m_jumpTime + 1.8f < game.time () && hmove.duckTapUntil < game.time ());
+
+               if (wantChainHop || wantFreshHop) {
+                  TraceResult trUp {}, trFwd {};
+                  const Vector eyes = getEyesPos ();
+
+                  game.testLine (eyes, eyes + Vector (0.0f, 0.0f, 72.0f), TraceIgnore::Monsters, ent (), &trUp);
+                  game.testLine (pev->origin, pev->origin + dirNormal * 160.0f, TraceIgnore::Monsters, ent (), &trFwd);
+
+                  if (trUp.flFraction >= 1.0f && trFwd.flFraction >= 1.0f && !isDeadlyMove (pev->origin + dirNormal * 140.0f)) {
+                     const bool wallL = checkWallOnLeft ();
+                     const bool wallR = checkWallOnRight ();
+
+                     if (!wallL || !wallR) {
+                        if (wantChainHop) {
+                           hmove.airStrafeDir = -hmove.airStrafeDir;
+                           if ((hmove.airStrafeDir < 0 && wallL) || (hmove.airStrafeDir > 0 && wallR)) {
+                              hmove.airStrafeDir = -hmove.airStrafeDir;
+                           }
+                           --hmove.bhopChain;
+                        }
+                        else {
+                           if (wallL) {
+                              hmove.airStrafeDir = 1;
+                           }
+                           else if (wallR) {
+                              hmove.airStrafeDir = -1;
+                           }
+                           else {
+                              hmove.airStrafeDir = rg.chance (50) ? 1 : -1;
+                           }
+                           hmove.bhopChain = rg.chance (35) ? 1 : 0;
+                           hmove.nextHopTime = game.time () + rg.get (2.8f, 5.4f);
+                        }
+                        pev->button |= IN_JUMP;
+                        hmove.airStrafeUntil = game.time () + 0.65f;
+                     }
+                     else {
+                        hmove.bhopChain = 0;
+                        hmove.nextHopTime = game.time () + rg.get (1.5f, 3.0f);
+                     }
+                  }
+                  else {
+                     hmove.bhopChain = 0;
+                     if (wantFreshHop) {
+                        hmove.nextHopTime = game.time () + rg.get (1.2f, 2.4f);
+                     }
+                  }
+               }
+            }
+            else if (hmove.airStrafeUntil > game.time ()) {
+               // mid-air CS 1.6 strafe + synchronized camera curve
+               m_strafeSpeed = static_cast <float> (hmove.airStrafeDir) * pev->maxspeed * 0.85f;
+               g_humanAirYawOffset[moveSlot] = -static_cast <float> (hmove.airStrafeDir) * 14.0f;
+            }
+         }
+         else if (!isOnFloor () && hmove.airStrafeUntil > game.time ()) {
+            hmove.airStrafeUntil = 0.0f;
+            hmove.bhopChain = 0;
+         }
+
+         // 3. Classic CS 1.6 quick duck-tap (scroll-duck / russian-walk cadence) on flat runs
+         if (openSafeNav && isOnFloor () && !(pev->button & IN_JUMP) && m_moveSpeed > 180.0f) {
+            if (hmove.duckTapUntil > game.time ()) {
+               pev->button |= IN_DUCK;
+            }
+            else if (hmove.nextDuckTapTime < game.time ()) {
+               if (rg.chance (55)) {
+                  hmove.duckTapUntil = game.time () + rg.get (0.07f, 0.11f);
+                  pev->button |= IN_DUCK;
+               }
+               hmove.nextDuckTapTime = game.time () + rg.get (2.0f, 4.2f);
+            }
+         }
+
+         // 4. Subtle organic lane weaving in wide corridors so bots don't walk on a rigid laser line
+         if (openSafeNav && isOnFloor () && !(pev->button & IN_JUMP) && m_moveSpeed > 150.0f && cr::abs (m_strafeSpeed) < 10.0f) {
+            const bool wallL = checkWallOnLeft ();
+            const bool wallR = checkWallOnRight ();
+
+            if (hmove.weaveUntil < game.time ()) {
+               const int roll = rg.get (0, 2);
+               hmove.weaveDir = (roll == 0) ? -1 : ((roll == 1) ? 0 : 1);
+               hmove.weaveUntil = game.time () + rg.get (0.85f, 1.65f);
+            }
+
+            if (hmove.weaveDir < 0 && !wallL && !isDeadlyMove (pev->origin - pev->angles.right () * 48.0f)) {
+               m_strafeSpeed = -pev->maxspeed * 0.28f;
+            }
+            else if (hmove.weaveDir > 0 && !wallR && !isDeadlyMove (pev->origin + pev->angles.right () * 48.0f)) {
+               m_strafeSpeed = pev->maxspeed * 0.28f;
+            }
+            else {
+               hmove.weaveDir = 0;
+            }
+         }
+
+         // project desired world velocity onto pev->v_angle so movement matches camera orientation naturally
          Vector moveFwd {}, moveRight {};
          m_moveAngles.angleVectors (&moveFwd, &moveRight, nullptr);
 

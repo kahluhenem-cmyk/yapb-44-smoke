@@ -11,6 +11,7 @@ extern ConVar cv_human_aim;
 
 namespace {
    struct HumanCombatState {
+      float brakeUntil = 0.0f;
       float stopUntil = 0.0f;
       float crouchUntil = 0.0f;
       float nextCrouchTime = 0.0f;
@@ -1341,37 +1342,45 @@ void Bot::attackMovement () {
          m_combatStrafeDir = (m_combatStrafeDir == Dodge::Left ? Dodge::Right : Dodge::Left);
       };
 
-      // crisp human A/D counter-strafe rhythm depending on weapon class
+      // clearly visible CS 1.6 A/D strafe swings (0.42-0.78s carries the bot 75-135 units sideways)
       auto strafeUpdateTime = [&] () {
          if (usesKnife ()) {
             return game.time () + rg.get (0.45f, 0.80f);
          }
          else if (usesRifle () || usesHeavy () || usesPistol ()) {
-            return game.time () + rg.get (0.22f, 0.46f);
+            return game.time () + rg.get (0.42f, 0.78f);
          }
-         return game.time () + rg.get (0.30f, 0.58f);
+         return game.time () + rg.get (0.38f, 0.65f);
       };
 
-      // alternate A/D crisply with brief counter-strafe micro-stop on direction reversal
+      // deliberately alternate A/D with true opposite-key counter-strafe brake on reversal
       if (m_strafeSetTime < game.time ()) {
          const int prevDir = m_combatStrafeDir;
-         const auto &dirToPoint = (pev->origin - m_enemy->v.origin).normalize2d_apx ();
-         const auto &rightSide = m_enemy->v.v_angle.right ().normalize2d_apx ();
 
-         if ((dirToPoint | rightSide) < 0.0f) {
-            m_combatStrafeDir = Dodge::Right;
+         if (cv_human_aim.bool_ () && (prevDir == Dodge::Left || prevDir == Dodge::Right) && rg.chance (75)) {
+            swapStrafeCombatDir ();
          }
          else {
-            m_combatStrafeDir = Dodge::Left;
-         }
+            const auto &dirToPoint = (pev->origin - m_enemy->v.origin).normalize2d_apx ();
+            const auto &rightSide = m_enemy->v.v_angle.right ().normalize2d_apx ();
 
-         if (rg.chance (60)) {
-            swapStrafeCombatDir ();
+            if ((dirToPoint | rightSide) < 0.0f) {
+               m_combatStrafeDir = Dodge::Right;
+            }
+            else {
+               m_combatStrafeDir = Dodge::Left;
+            }
+
+            if (rg.chance (50)) {
+               swapStrafeCombatDir ();
+            }
          }
          m_strafeSetTime = strafeUpdateTime ();
 
-         if (cv_human_aim.bool_ () && !usesKnife () && !m_isReloading && m_combatStrafeDir != prevDir && (usesRifle () || usesHeavy () || usesPistol ()) && distance > 240.0f && rg.chance (65)) {
-            cstate.stopUntil = game.time () + rg.get (0.10f, 0.16f);
+         if (cv_human_aim.bool_ () && !usesKnife () && !m_isReloading && m_combatStrafeDir != prevDir && (usesRifle () || usesHeavy () || usesPistol ()) && distance > 200.0f && rg.chance (70)) {
+            // push opposite key briefly to kill CS 1.6 momentum, then hold steady for an accurate burst
+            cstate.brakeUntil = game.time () + rg.get (0.09f, 0.12f);
+            cstate.stopUntil = cstate.brakeUntil + rg.get (0.08f, 0.14f);
          }
       }
 
@@ -1426,25 +1435,47 @@ void Bot::attackMovement () {
             m_moveSpeed = 0.0f;
          }
 
-         // brief counter-strafe stop for crisp accurate taps/bursts
-         if (cv_human_aim.bool_ () && !m_isReloading && cstate.stopUntil > game.time ()) {
-            m_strafeSpeed = 0.0f;
-            m_moveSpeed = 0.0f;
+         // true opposite-key counter-strafe brake followed by brief accurate burst stop
+         if (cv_human_aim.bool_ () && !m_isReloading) {
+            if (cstate.brakeUntil > game.time ()) {
+               Vector viewRight {};
+               Vector (0.0f, pev->v_angle.y, 0.0f).angleVectors (nullptr, &viewRight, nullptr);
+               const float lateralSpeed = pev->velocity | viewRight;
+
+               if (cr::abs (lateralSpeed) > 35.0f) {
+                  m_strafeSpeed = (lateralSpeed > 0.0f) ? -pev->maxspeed : pev->maxspeed;
+               }
+               else {
+                  m_strafeSpeed = 0.0f;
+               }
+               m_moveSpeed = 0.0f;
+            }
+            else if (cstate.stopUntil > game.time ()) {
+               m_strafeSpeed = 0.0f;
+               m_moveSpeed = 0.0f;
+            }
          }
 
-         // human mid-spray crouch-tap (drop for 0.35-0.65s mid-duel, then stand back up and strafe)
-         if (cv_human_aim.bool_ () && !m_isReloading && !usesSniper () && isOnFloor () && !isInNarrowPlace () && distance > 180.0f && distance < 950.0f && ((m_oldButtons & IN_ATTACK) || m_wantsToFire)) {
+         // visible mid-duel crouch-tap/spray (fixed trigger: m_wantsToFire is set after executeTasks, so check live engagement)
+         const bool engagedFire = (m_states & Sense::SeeingEnemy) && ((m_oldButtons & IN_ATTACK) || m_shootTime + 0.35f > game.time () || isInViewCone (m_enemy->v.origin));
+
+         if (cv_human_aim.bool_ () && !m_isReloading && !usesSniper () && isOnFloor () && !isInNarrowPlace () && distance > 160.0f && distance < 1000.0f && engagedFire) {
             if (cstate.crouchUntil > game.time ()) {
                m_duckTime = cstate.crouchUntil;
                m_strafeSpeed = 0.0f;
                m_moveSpeed = 0.0f;
             }
-            else if (cstate.nextCrouchTime < game.time () && rg.chance (45)) {
-               cstate.crouchUntil = game.time () + rg.get (0.35f, 0.65f);
-               cstate.nextCrouchTime = cstate.crouchUntil + rg.get (1.6f, 3.0f);
-               m_duckTime = cstate.crouchUntil;
-               m_strafeSpeed = 0.0f;
-               m_moveSpeed = 0.0f;
+            else if (cstate.nextCrouchTime < game.time ()) {
+               if (rg.chance (55)) {
+                  cstate.crouchUntil = game.time () + rg.get (0.45f, 0.85f);
+                  cstate.nextCrouchTime = cstate.crouchUntil + rg.get (1.5f, 2.8f);
+                  m_duckTime = cstate.crouchUntil;
+                  m_strafeSpeed = 0.0f;
+                  m_moveSpeed = 0.0f;
+               }
+               else {
+                  cstate.nextCrouchTime = game.time () + rg.get (0.8f, 1.4f);
+               }
             }
          }
       }
@@ -1485,6 +1516,18 @@ void Bot::attackMovement () {
    if (m_isReloading) {
       m_moveSpeed = -pev->maxspeed;
       m_duckTime = game.time () - 1.0f;
+
+      if (cv_human_aim.bool_ () && cr::abs (m_strafeSpeed) < 10.0f) {
+         if (m_combatStrafeDir == Dodge::Left && !checkWallOnLeft ()) {
+            m_strafeSpeed = -pev->maxspeed;
+         }
+         else if (!checkWallOnRight ()) {
+            m_strafeSpeed = pev->maxspeed;
+         }
+         else if (!checkWallOnLeft ()) {
+            m_strafeSpeed = -pev->maxspeed;
+         }
+      }
    }
 
    if (!isInWater () && !isOnLadder () && (cr::abs (m_moveSpeed) > 0.0f || cr::abs (m_strafeSpeed) > 0.0f)) {

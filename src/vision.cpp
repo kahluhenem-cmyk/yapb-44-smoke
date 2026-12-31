@@ -11,6 +11,8 @@ ConVar cv_max_nodes_for_predict ("max_nodes_for_predict", "25", "Maximum number 
 ConVar cv_whose_your_daddy ("whose_your_daddy", "0", "Enables or disables extra hard difficulty for bots.");
 ConVar cv_human_aim ("human_aim", "1", "Enables competitive human-like camera rotation, active corner scanning, and camera-relative movement.");
 
+float g_humanAirYawOffset[kGameMaxPlayers] {};
+
 namespace {
    struct HumanAimState {
       Vector scanTarget {};
@@ -202,9 +204,9 @@ void Bot::setAimDirection () {
          state.resetTime = game.time ();
 
          if (state.campDriftUntil < game.time ()) {
-            state.campYawOffset = rg.get (-7.0f, 7.0f);
-            state.campPitchOffset = rg.get (-1.2f, 1.2f);
-            state.campDriftUntil = game.time () + rg.get (1.1f, 2.3f);
+            state.campYawOffset = rg.get (-5.0f, 5.0f);
+            state.campPitchOffset = rg.get (-0.8f, 0.8f);
+            state.campDriftUntil = game.time () + rg.get (1.8f, 3.4f);
          }
          const Vector eyes = getEyesPos ();
          const Vector toSafe = m_lookAtSafe - eyes;
@@ -258,8 +260,8 @@ void Bot::setAimDirection () {
          }
       }
 
-      // active human corner / doorway scanning while moving through the map
-      if (cv_human_aim.bool_ () && m_canChooseAimDirection && m_moveToGoal && !onLadder && !isInWater () && !m_isStuck && !(pev->button & IN_DUCK) && !(m_pathFlags & NodeFlag::Crouch) && !(m_currentTravelFlags & PathFlag::Jump) && !(m_aimFlags & AimFlags::Danger) && game.isNullEntity (m_enemy) && m_seeEnemyTime + 1.5f < game.time () && getCurrentTaskId () != Task::EscapeFromBomb) {
+      // deliberate human corner / doorway checks (only glance at real open side angles, never twitchy)
+      if (cv_human_aim.bool_ () && m_canChooseAimDirection && m_moveToGoal && isOnFloor () && !onLadder && !isInWater () && !m_isStuck && !(pev->button & IN_DUCK) && !(m_pathFlags & NodeFlag::Crouch) && !(m_currentTravelFlags & PathFlag::Jump) && !(m_aimFlags & AimFlags::Danger) && game.isNullEntity (m_enemy) && m_seeEnemyTime + 2.0f < game.time () && getCurrentTaskId () != Task::EscapeFromBomb) {
          const int slot = cr::clamp (index (), 0, kGameMaxPlayers - 1);
          auto &state = g_humanAim[slot];
 
@@ -271,20 +273,19 @@ void Bot::setAimDirection () {
          const Vector eyes = getEyesPos ();
 
          if (state.scanUntil > game.time () && !state.scanTarget.empty ()) {
-            // keep looking at the checked doorway/corner if still reasonably visible
             TraceResult tr {};
             game.testLine (eyes, state.scanTarget, TraceIgnore::Monsters, ent (), &tr);
 
-            if (tr.flFraction >= 0.35f) {
+            if (tr.flFraction >= 0.45f) {
                m_lookAt = state.scanTarget;
             }
             else {
                state.scanUntil = 0.0f;
             }
          }
-         else if (state.nextScanTime < game.time () && m_moveSpeed > 50.0f) {
-            constexpr float kProbeDist = 480.0f;
-            constexpr float kOffsets[4] = { -58.0f, -28.0f, 28.0f, 58.0f };
+         else if (state.nextScanTime < game.time () && m_moveSpeed > 80.0f) {
+            constexpr float kProbeDist = 520.0f;
+            constexpr float kOffsets[4] = { -42.0f, -24.0f, 24.0f, 42.0f };
 
             const float baseYaw = (m_lookAt - eyes).yaw ();
             Vector candidates[4] {};
@@ -297,19 +298,19 @@ void Bot::setAimDirection () {
 
                game.testLine (eyes, probeEnd, TraceIgnore::Monsters, ent (), &tr);
 
-               if (tr.flFraction >= 0.45f) {
+               if (tr.flFraction >= 0.60f) {
                   candidates[numCandidates++] = eyes + probeDir * (kProbeDist * cr::min (tr.flFraction, 0.85f));
                }
             }
 
-            if (numCandidates > 0) {
+            if (numCandidates > 0 && rg.chance (65)) {
                state.scanTarget = candidates[rg.get (0, numCandidates - 1)];
-               state.scanUntil = game.time () + rg.get (0.35f, 0.72f);
-               state.nextScanTime = state.scanUntil + rg.get (0.65f, 1.55f);
+               state.scanUntil = game.time () + rg.get (0.45f, 0.85f);
+               state.nextScanTime = state.scanUntil + rg.get (2.0f, 4.2f);
                m_lookAt = state.scanTarget;
             }
             else {
-               state.nextScanTime = game.time () + rg.get (0.45f, 0.90f);
+               state.nextScanTime = game.time () + rg.get (1.2f, 2.4f);
             }
          }
       }
@@ -540,57 +541,64 @@ void Bot::updateLookAngles () {
    const bool isHoldingPixel = !isCombatAim && ((m_aimFlags & AimFlags::Camp) != 0);
    const bool isWydCombat = (m_difficulty == Difficulty::Expert) && ((m_aimFlags & AimFlags::Enemy) != 0) && (m_wantsToFire || usesSniper ()) && hasWhoseYourDaddy ();
 
-   // crisp human competitive mouse flicks (~100-120ms for 45-90 deg in combat, ~200ms smooth corner sweeps)
-   float yawStiffness = 320.0f;
-   float yawZeta = 0.88f;
-   float yawMaxAccel = 6500.0f;
-   float yawMaxVel = 760.0f;
+   // subtle human mouse curve into air-strafe direction while jumping in navigation
+   const int aimSlot = cr::clamp (index (), 0, kGameMaxPlayers - 1);
+
+   if (!isCombatAim && !isOnFloor () && !isOnLadder () && !isInWater () && !cr::fzero (g_humanAirYawOffset[aimSlot])) {
+      direction.y = cr::wrapAngle (direction.y + g_humanAirYawOffset[aimSlot]);
+   }
+
+   // smooth natural sweeps while navigating; fast competitive mouse flicks strictly in combat
+   float yawStiffness = 155.0f;
+   float yawZeta = 1.00f;
+   float yawMaxAccel = 2800.0f;
+   float yawMaxVel = 400.0f;
 
    if (isWydCombat) {
-      yawStiffness = 1150.0f;
-      yawZeta = 0.78f;
-      yawMaxAccel = 22000.0f;
-      yawMaxVel = 1750.0f;
+      yawStiffness = 1100.0f;
+      yawZeta = 0.80f;
+      yawMaxAccel = 21000.0f;
+      yawMaxVel = 1700.0f;
    }
    else if (isCombatAim) {
       if (m_difficulty >= Difficulty::Expert) {
-         yawStiffness = 920.0f;
-         yawZeta = 0.74f;
-         yawMaxAccel = 17000.0f;
-         yawMaxVel = 1450.0f;
+         yawStiffness = 860.0f;
+         yawZeta = 0.76f;
+         yawMaxAccel = 16000.0f;
+         yawMaxVel = 1400.0f;
       }
       else if (m_difficulty == Difficulty::Hard) {
-         yawStiffness = 680.0f;
-         yawZeta = 0.76f;
-         yawMaxAccel = 13000.0f;
-         yawMaxVel = 1180.0f;
+         yawStiffness = 620.0f;
+         yawZeta = 0.78f;
+         yawMaxAccel = 12000.0f;
+         yawMaxVel = 1120.0f;
       }
       else if (m_difficulty == Difficulty::Normal) {
-         yawStiffness = 480.0f;
-         yawZeta = 0.78f;
-         yawMaxAccel = 9200.0f;
-         yawMaxVel = 920.0f;
+         yawStiffness = 440.0f;
+         yawZeta = 0.80f;
+         yawMaxAccel = 8400.0f;
+         yawMaxVel = 880.0f;
       }
       else {
-         yawStiffness = 280.0f;
-         yawZeta = 0.84f;
-         yawMaxAccel = 5200.0f;
-         yawMaxVel = 620.0f;
+         yawStiffness = 260.0f;
+         yawZeta = 0.86f;
+         yawMaxAccel = 4800.0f;
+         yawMaxVel = 600.0f;
       }
    }
    else if (isHoldingPixel) {
-      yawStiffness = 180.0f;
-      yawZeta = 0.96f;
-      yawMaxAccel = 3800.0f;
-      yawMaxVel = 460.0f;
+      yawStiffness = 120.0f;
+      yawZeta = 1.02f;
+      yawMaxAccel = 2200.0f;
+      yawMaxVel = 300.0f;
    }
    else {
-      // navigation / corner-check sweep: brisk, smooth human mouse sweep
-      const float navScale = 0.78f + 0.07f * cr::clamp (static_cast <float> (m_difficulty), 0.0f, 4.0f);
-      yawStiffness = 320.0f * navScale;
-      yawZeta = 0.88f;
-      yawMaxAccel = 6500.0f * navScale;
-      yawMaxVel = 760.0f * navScale;
+      // calm, fluid human mouse pan during exploration and corner slicing (no robotic head-whipping)
+      const float navScale = 0.84f + 0.05f * cr::clamp (static_cast <float> (m_difficulty), 0.0f, 4.0f);
+      yawStiffness = 155.0f * navScale;
+      yawZeta = 1.00f;
+      yawMaxAccel = 2800.0f * navScale;
+      yawMaxVel = 400.0f * navScale;
    }
 
    // pitch tracks slightly softer and critically damped for head-level stability
