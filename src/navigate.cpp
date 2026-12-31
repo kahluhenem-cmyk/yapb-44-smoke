@@ -136,11 +136,9 @@ int Bot::findBestGoal () {
          defensive += 10.0f;
       }
    }
-   else if (game.mapIs (MapFlags::Demolition) && m_team == Team::Terrorist && bots.getRoundStartTime () + 10.0f < game.time ()) {
-      // send some terrorists to guard planted bomb
-      if (!m_defendedBomb && bots.isBombPlanted () && getCurrentTaskId () != Task::EscapeFromBomb && getBombTimeleft () >= 15.0f) {
-         return m_chosenGoalIndex = findDefendNode (graph.getBombOrigin ());
-      }
+   else if (game.mapIs (MapFlags::Demolition) && m_team == Team::Terrorist && bots.isBombPlanted () && getCurrentTaskId () != Task::EscapeFromBomb && !isOutOfBombTimer () && !graph.getBombOrigin ().empty ()) {
+      // keep terrorists guarding the planted bomb until the <= 6s escape window
+      return m_chosenGoalIndex = findDefendNode (graph.getBombOrigin ());
    }
    else if (game.mapIs (MapFlags::Escape)) {
       if (m_team == Team::Terrorist) {
@@ -228,16 +226,15 @@ int Bot::findBestGoalWhenBombAction () {
          m_defendedBomb = true;
 
          result = findDefendNode (bombOrigin);
-         const Path &path = graph[result];
 
          const float bombTimer = mp_c4timer.float_ ();
-         const float timeMidBlowup = bots.getTimeBombPlanted () + (bombTimer * 0.5f + bombTimer * 0.25f) - graph.calculateTravelTime (pev->maxspeed, pev->origin, path.origin);
+         const float guardUntil = bots.getTimeBombPlanted () + cr::max (bombTimer - 6.0f, 0.0f);
 
-         if (timeMidBlowup > game.time ()) {
+         if (guardUntil > game.time ()) {
             clearTask (Task::MoveToPosition); // remove any move tasks
 
-            startTask (Task::Camp, TaskPri::Camp, kInvalidNodeIndex, timeMidBlowup, true); // push camp task on to stack
-            startTask (Task::MoveToPosition, TaskPri::MoveToPosition, result, timeMidBlowup, true); // push  move command
+            startTask (Task::Camp, TaskPri::Camp, kInvalidNodeIndex, guardUntil, true); // push camp task on to stack
+            startTask (Task::MoveToPosition, TaskPri::MoveToPosition, result, guardUntil, true); // push move command
 
             // decide to duck or not to duck
             selectCampButtons (result);
@@ -247,7 +244,7 @@ int Bot::findBestGoalWhenBombAction () {
             }
          }
          else {
-            pushRadioMessage (Radio::ShesGonnaBlow); // issue an additional radio message
+            pushRadioMessage (Radio::ShesGonnaBlow); // only warn inside the <= 6s escape window
          }
          return result;
       }
@@ -2378,35 +2375,89 @@ bool Bot::advanceMovement () {
 void Bot::setPathOrigin () {
    constexpr int kMaxAlternatives = 5;
 
-   // if node radius non zero vary origin a bit depending on the body angles
-   if (m_path->radius > 0.0f) {
-      int nearestIndex = kInvalidNodeIndex;
+   // keep exact center on special nodes/links (ladders, lifts, crouch spots, jumps)
+   bool hasSpecialLink = false;
+
+   for (const auto &link : m_path->links) {
+      if (link.flags != 0) {
+         hasSpecialLink = true;
+         break;
+      }
+   }
+
+   // if node radius non zero, curve smoothly toward the next waypoint instead of random zig-zags
+   if (m_path->radius > 0.0f && !hasSpecialLink && !(m_pathFlags & (NodeFlag::Ladder | NodeFlag::Lift | NodeFlag::Crouch)) && !(m_currentTravelFlags & PathFlag::Jump)) {
+      bool smoothed = false;
 
       if (!m_pathWalk.empty () && m_pathWalk.hasNext ()) {
-         Vector orgs[kMaxAlternatives] {};
+         const int nextIndex = m_pathWalk.next ();
 
-         for (int i = 0; i < kMaxAlternatives; ++i) {
-            orgs[i] = m_pathOrigin + Vector (rg.get (-m_path->radius, m_path->radius), rg.get (-m_path->radius, m_path->radius), 0.0f);
-         }
-         float nearestDistanceSq = kInfiniteDistance;
+         if (graph.exists (nextIndex) && nextIndex != m_currentNodeIndex) {
+            const Vector toCurr = (m_pathOrigin - pev->origin).normalize2d_apx ();
+            const Vector toNext = (graph[nextIndex].origin - m_pathOrigin).normalize2d_apx ();
+            const Vector curveDir = (toNext - toCurr).normalize2d_apx ();
 
-         for (int i = 0; i < kMaxAlternatives; ++i) {
-            const float distanceSq = pev->origin.distanceSq (orgs[i]);
+            const float cornerTurn = cr::clamp (1.0f - (toCurr | toNext), 0.0f, 1.0f);
+            const float shiftDist = cr::clamp (m_path->radius * 0.7f * cornerTurn, 0.0f, m_path->radius * 0.75f);
 
-            if (distanceSq < nearestDistanceSq) {
-               nearestIndex = i;
-               nearestDistanceSq = distanceSq;
+            if (shiftDist > 2.0f) {
+               const Vector candidate = m_pathOrigin + Vector (curveDir.x * shiftDist, curveDir.y * shiftDist, 0.0f);
+               const Vector lift { 0.0f, 0.0f, 16.0f };
+               TraceResult tr {};
+
+               game.testLine (m_pathOrigin + lift, candidate + lift, TraceIgnore::Monsters, ent (), &tr);
+
+               if (tr.flFraction >= 1.0f) {
+                  m_pathOrigin = candidate;
+                  smoothed = true;
+               }
             }
-         }
+            else {
+               // straight corridor: keep tight lateral variance for natural flow
+               const Vector perp (-toNext.y, toNext.x, 0.0f);
+               const float lateral = rg.get (-m_path->radius * 0.25f, m_path->radius * 0.25f);
+               const Vector candidate = m_pathOrigin + Vector (perp.x * lateral, perp.y * lateral, 0.0f);
+               const Vector lift { 0.0f, 0.0f, 16.0f };
+               TraceResult tr {};
 
-         // set the origin if found alternative
-         if (nearestIndex != kInvalidNodeIndex) {
-            m_pathOrigin = orgs[nearestIndex];
+               game.testLine (m_pathOrigin + lift, candidate + lift, TraceIgnore::Monsters, ent (), &tr);
+
+               if (tr.flFraction >= 1.0f) {
+                  m_pathOrigin = candidate;
+                  smoothed = true;
+               }
+            }
          }
       }
 
-      if (nearestIndex == kInvalidNodeIndex) {
-         m_pathOrigin += Vector (pev->angles.x, cr::wrapAngle (pev->angles.y + rg.get (-90.0f, 90.0f)), 0.0f).forward () * rg.get (0.0f, m_path->radius);
+      if (!smoothed) {
+         int nearestIndex = kInvalidNodeIndex;
+
+         if (!m_pathWalk.empty () && m_pathWalk.hasNext ()) {
+            Vector orgs[kMaxAlternatives] {};
+
+            for (int i = 0; i < kMaxAlternatives; ++i) {
+               orgs[i] = m_pathOrigin + Vector (rg.get (-m_path->radius, m_path->radius), rg.get (-m_path->radius, m_path->radius), 0.0f);
+            }
+            float nearestDistanceSq = kInfiniteDistance;
+
+            for (int i = 0; i < kMaxAlternatives; ++i) {
+               const float distanceSq = pev->origin.distanceSq (orgs[i]);
+
+               if (distanceSq < nearestDistanceSq) {
+                  nearestIndex = i;
+                  nearestDistanceSq = distanceSq;
+               }
+            }
+
+            if (nearestIndex != kInvalidNodeIndex) {
+               m_pathOrigin = orgs[nearestIndex];
+            }
+         }
+
+         if (nearestIndex == kInvalidNodeIndex) {
+            m_pathOrigin += Vector (pev->angles.x, cr::wrapAngle (pev->angles.y + rg.get (-90.0f, 90.0f)), 0.0f).forward () * rg.get (0.0f, m_path->radius);
+         }
       }
    }
 

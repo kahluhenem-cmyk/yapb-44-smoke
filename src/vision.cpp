@@ -102,12 +102,15 @@ void Bot::setAimDirection () {
    else if (flags & AimFlags::Entity) {
       m_lookAt = m_entity;
 
-      // do not look at hostages legs
+      // do not look at hostages legs or stare at the floor approaching ground pickups
       if (m_pickupType == Pickup::Hostage) {
          m_lookAt.z += 48.0f;
       }
       else if (m_pickupType == Pickup::Weapon) {
          m_lookAt.z += 72.0f;
+      }
+      else if (m_pickupType == Pickup::DroppedC4 && pev->origin.distanceSq2d (m_entity) > cr::sqrf (64.0f)) {
+         m_lookAt.z = getEyesPos ().z;
       }
    }
    else if (flags & AimFlags::LastEnemy) {
@@ -152,7 +155,7 @@ void Bot::setAimDirection () {
 
       if (changePredictedEnemy) {
          if (isPredictedIndexApplicable ()) {
-            m_lookAtPredict = graph[predictNode].origin;
+            m_lookAtPredict = graph[predictNode].origin + pev->view_ofs;
 
             m_timeNextTracking = game.time () + rg.get (0.5f, 1.0f);
             m_trackingEdict = m_lastEnemy;
@@ -176,15 +179,16 @@ void Bot::setAimDirection () {
    }
    else if (flags & AimFlags::Nav) {
       m_lookAt = m_destOrigin;
+      const bool onLadder = (m_pathFlags & NodeFlag::Ladder) || isOnLadder ();
 
-      if (m_moveToGoal && m_seeEnemyTime + 4.0f < game.time () && !m_isStuck && m_moveSpeed > getShiftSpeed () && !(pev->button & IN_DUCK) && m_currentNodeIndex != kInvalidNodeIndex && !(m_pathFlags & (NodeFlag::Ladder | NodeFlag::Crouch)) && m_pathWalk.hasNext () && pev->origin.distanceSq (m_destOrigin) < cr::sqrf (512.0f)) {
+      if (m_moveToGoal && m_seeEnemyTime + 2.0f < game.time () && !m_isStuck && m_moveSpeed > 0.0f && !(pev->button & IN_DUCK) && m_currentNodeIndex != kInvalidNodeIndex && !onLadder && !(m_pathFlags & NodeFlag::Crouch) && m_pathWalk.hasNext () && pev->origin.distanceSq (m_destOrigin) < cr::sqrf (512.0f)) {
          const auto nextPathIndex = m_pathWalk.next ();
          const auto doubleNextPath = m_pathWalk.doubleNext ();
 
-         if (vistab.visible (m_currentNodeIndex, doubleNextPath)) {
+         if (graph.exists (doubleNextPath) && vistab.visible (m_currentNodeIndex, doubleNextPath)) {
             m_lookAt = graph[doubleNextPath].origin + pev->view_ofs;
          }
-         else if (vistab.visible (m_currentNodeIndex, nextPathIndex)) {
+         else if (graph.exists (nextPathIndex) && vistab.visible (m_currentNodeIndex, nextPathIndex)) {
             m_lookAt = graph[nextPathIndex].origin + pev->view_ofs;
          }
          else {
@@ -194,17 +198,17 @@ void Bot::setAimDirection () {
       else {
          m_lookAt = m_destOrigin;
       }
-      const bool onLadder = (m_pathFlags & NodeFlag::Ladder);
 
-      if (m_canChooseAimDirection && m_seeEnemyTime + 4.0f < game.time () && m_currentNodeIndex != kInvalidNodeIndex && !onLadder) {
+      if (m_canChooseAimDirection && m_seeEnemyTime + 2.5f < game.time () && m_currentNodeIndex != kInvalidNodeIndex && !onLadder) {
          const auto dangerIndex = practice.getIndex (m_team, m_currentNodeIndex, m_currentNodeIndex);
 
          if (graph.exists (dangerIndex) && vistab.visible (m_currentNodeIndex, dangerIndex) && !(graph[dangerIndex].flags & NodeFlag::Crouch)) {
-            if (pev->origin.distanceSq (graph[dangerIndex].origin) < cr::sqrf (512.0f)) {
-               m_lookAt = m_destOrigin;
-            }
-            else {
-               m_lookAt = graph[dangerIndex].origin + pev->view_ofs;
+            const Vector dangerSpot = graph[dangerIndex].origin + pev->view_ofs;
+            const float dangerDistSq = pev->origin.distanceSq (graph[dangerIndex].origin);
+
+            // pre-aim forward/side danger angles (avoid robotic 180-degree backward head snaps while running)
+            if (dangerDistSq >= cr::sqrf (220.0f) && isInFOV (dangerSpot - getEyesPos ()) < 105.0f) {
+               m_lookAt = dangerSpot;
 
                // add danger flags
                m_aimFlags |= AimFlags::Danger;
@@ -226,9 +230,13 @@ void Bot::setAimDirection () {
          m_lookAt = m_lastVictimOrigin;
       }
 
-      // don't look at bottom of node, if reached it
-      if (m_lookAt == m_destOrigin && !onLadder) {
-         m_lookAt.z = getEyesPos ().z;
+      // competitive crosshair discipline: keep view leveled near head height on flat paths instead of staring at floor/nodes
+      if (!onLadder && !isInWater () && !(m_pathFlags & NodeFlag::Crouch)) {
+         const float eyeZ = getEyesPos ().z;
+
+         if (m_lookAt == m_destOrigin || pev->origin.distanceSq2d (m_lookAt) < cr::sqrf (96.0f) || cr::abs (m_lookAt.z - eyeZ) < 42.0f) {
+            m_lookAt.z = eyeZ;
+         }
       }
    }
 
@@ -356,6 +364,25 @@ void Bot::updateLookAngles () {
    Vector direction = (m_lookAt - getEyesPos ()).angles ();
    direction.x = -direction.x; // invert for engine
 
+   // competitive spray / recoil pull-down compensation during active gunfire
+   if ((m_aimFlags & AimFlags::Enemy) && !usesKnife () && !usesSniper () && !m_isUsingGrenade && ((m_oldButtons & IN_ATTACK) || m_shootTime + 0.15f > game.time ())) {
+      float recoilComp = 0.0f;
+
+      if (m_difficulty == Difficulty::Normal) {
+         recoilComp = 0.30f;
+      }
+      else if (m_difficulty == Difficulty::Hard) {
+         recoilComp = 0.55f;
+      }
+      else if (m_difficulty >= Difficulty::Expert) {
+         recoilComp = hasWhoseYourDaddy () ? 0.90f : 0.78f;
+      }
+
+      if (recoilComp > 0.0f) {
+         direction.x = cr::clamp (direction.x - pev->punchangle.x * recoilComp, -89.0f, 89.0f);
+         direction.y = cr::wrapAngle (direction.y - pev->punchangle.y * recoilComp);
+      }
+   }
    direction.clampAngles ();
 
    // lower skilled bot's have lower aiming
@@ -366,46 +393,110 @@ void Bot::updateLookAngles () {
       return;
    }
 
-   // just force directioon
-   if (m_difficulty == Difficulty::Expert && (m_aimFlags & AimFlags::Enemy) && (m_wantsToFire || usesSniper ()) && hasWhoseYourDaddy ()) {
-      pev->v_angle = direction;
-      pev->v_angle.clampAngles ();
+   const bool isCombatAim = ((m_aimFlags & (AimFlags::Enemy | AimFlags::LastEnemy | AimFlags::Grenade)) != 0) || m_wantsToFire;
+   const bool isHoldingPixel = !isCombatAim && ((m_aimFlags & AimFlags::Camp) != 0);
+   const bool isWydCombat = (m_difficulty == Difficulty::Expert) && ((m_aimFlags & AimFlags::Enemy) != 0) && (m_wantsToFire || usesSniper ()) && hasWhoseYourDaddy ();
 
-      updateBodyAngles ();
-      return;
+   // fast/competitive spring-damper tuning (crisp flicks, clean stops, zero vertical bobble)
+   float yawStiffness = 160.0f;
+   float yawZeta = 1.00f;
+   float yawMaxAccel = 3000.0f;
+   float yawMaxVel = 500.0f;
+
+   if (isWydCombat) {
+      yawStiffness = 520.0f;
+      yawZeta = 0.85f;
+      yawMaxAccel = 9200.0f;
+      yawMaxVel = 1200.0f;
    }
-   const float aimSkill = cr::clamp (static_cast <float> (m_difficulty), 1.0f, 4.0f) * 25.0f;
-
-   float accelerate = aimSkill * 30.0f;
-   float stiffness = aimSkill * 2.0f;
-   float damping = aimSkill * 0.25f;
-
-   if (((m_aimFlags & (AimFlags::Enemy | AimFlags::Entity | AimFlags::Grenade)) || m_wantsToFire) && m_difficulty > Difficulty::Normal) {
-      if (m_difficulty == Difficulty::Expert) {
-         accelerate += 600.0f;
+   else if (isCombatAim) {
+      if (m_difficulty >= Difficulty::Expert) {
+         yawStiffness = 400.0f;
+         yawZeta = 0.82f;
+         yawMaxAccel = 7000.0f;
+         yawMaxVel = 960.0f;
       }
-      stiffness += 100.0f;
-      damping -= 5.0f;
+      else if (m_difficulty == Difficulty::Hard) {
+         yawStiffness = 290.0f;
+         yawZeta = 0.84f;
+         yawMaxAccel = 5200.0f;
+         yawMaxVel = 780.0f;
+      }
+      else {
+         yawStiffness = 195.0f;
+         yawZeta = 0.88f;
+         yawMaxAccel = 3600.0f;
+         yawMaxVel = 580.0f;
+      }
    }
-   m_idealAngles = pev->v_angle;
-
-   const float angleDiffPitch = cr::anglesDifference (direction.x, m_idealAngles.x);
-   const float angleDiffYaw = cr::anglesDifference (direction.y, m_idealAngles.y);
-
-   if (cr::abs (angleDiffYaw) < 1.0f) {
-      m_lookYawVel = 0.0f;
-      m_idealAngles.y = direction.y;
+   else if (isHoldingPixel) {
+      yawStiffness = 95.0f;
+      yawZeta = 1.06f;
+      yawMaxAccel = 1800.0f;
+      yawMaxVel = 320.0f;
    }
    else {
-      const float accel = cr::clamp (stiffness * angleDiffYaw - damping * m_lookYawVel, -accelerate, accelerate);
-
-      m_lookYawVel += delta * accel;
-      m_idealAngles.y += delta * m_lookYawVel;
+      // navigation / corner pre-aiming: responsive and smooth
+      const float navScale = 0.85f + 0.08f * cr::clamp (static_cast <float> (m_difficulty), 1.0f, 4.0f);
+      yawStiffness = 145.0f * navScale;
+      yawZeta = 1.00f;
+      yawMaxAccel = 2800.0f * navScale;
+      yawMaxVel = 470.0f * navScale;
    }
-   const float accel = cr::clamp (2.0f * stiffness * angleDiffPitch - damping * m_lookPitchVel, -accelerate, accelerate);
 
-   m_lookPitchVel += delta * accel;
-   m_idealAngles.x += cr::clamp (delta * m_lookPitchVel, -89.0f, 89.0f);
+   // pitch tracks slightly softer and critically damped so the crosshair stays steady vertically
+   const float pitchStiffness = yawStiffness * 0.72f;
+   const float pitchZeta = isCombatAim ? 0.98f : 1.06f;
+   const float pitchMaxAccel = yawMaxAccel * 0.72f;
+   const float pitchMaxVel = yawMaxVel * 0.72f;
+
+   const float yawDamping = 2.0f * cr::sqrtf (yawStiffness) * yawZeta;
+   const float pitchDamping = 2.0f * cr::sqrtf (pitchStiffness) * pitchZeta;
+
+   m_idealAngles = pev->v_angle;
+
+   // sub-step when frame delta is large so camera motion stays identical across server tickrates
+   const int subSteps = delta > 0.02f ? 2 : 1;
+   const float stepDelta = delta / static_cast <float> (subSteps);
+
+   for (int step = 0; step < subSteps; ++step) {
+      const float angleDiffYaw = cr::anglesDifference (direction.y, m_idealAngles.y);
+      const float angleDiffPitch = cr::anglesDifference (direction.x, m_idealAngles.x);
+
+      if (cr::abs (angleDiffYaw) < 0.25f && cr::abs (m_lookYawVel) < 20.0f) {
+         m_lookYawVel = 0.0f;
+         m_idealAngles.y = direction.y;
+      }
+      else {
+         const float yawAccel = cr::clamp (yawStiffness * angleDiffYaw - yawDamping * m_lookYawVel, -yawMaxAccel, yawMaxAccel);
+         m_lookYawVel = cr::clamp (m_lookYawVel + stepDelta * yawAccel, -yawMaxVel, yawMaxVel);
+
+         float yawMove = stepDelta * m_lookYawVel;
+
+         if (cr::abs (angleDiffYaw) < 2.0f && cr::abs (yawMove) > cr::abs (angleDiffYaw) * 1.15f) {
+            yawMove = angleDiffYaw;
+            m_lookYawVel = 0.0f;
+         }
+         m_idealAngles.y = cr::wrapAngle (m_idealAngles.y + yawMove);
+      }
+
+      if (cr::abs (angleDiffPitch) < 0.25f && cr::abs (m_lookPitchVel) < 20.0f) {
+         m_lookPitchVel = 0.0f;
+         m_idealAngles.x = direction.x;
+      }
+      else {
+         const float pitchAccel = cr::clamp (pitchStiffness * angleDiffPitch - pitchDamping * m_lookPitchVel, -pitchMaxAccel, pitchMaxAccel);
+         m_lookPitchVel = cr::clamp (m_lookPitchVel + stepDelta * pitchAccel, -pitchMaxVel, pitchMaxVel);
+
+         float pitchMove = stepDelta * m_lookPitchVel;
+
+         if (cr::abs (angleDiffPitch) < 2.0f && cr::abs (pitchMove) > cr::abs (angleDiffPitch) * 1.15f) {
+            pitchMove = angleDiffPitch;
+            m_lookPitchVel = 0.0f;
+         }
+         m_idealAngles.x = cr::clamp (m_idealAngles.x + pitchMove, -89.0f, 89.0f);
+      }
+   }
 
    pev->v_angle = m_idealAngles;
    pev->v_angle.clampAngles ();

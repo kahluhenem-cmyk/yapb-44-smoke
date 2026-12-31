@@ -655,16 +655,15 @@ void Bot::updatePickups () {
                   m_defendedBomb = true;
 
                   const int index = findDefendNode (origin);
-                  const Path &path = graph[index];
 
                   const float bombTimer = mp_c4timer.float_ ();
-                  const float timeMidBlowup = bots.getTimeBombPlanted () + (bombTimer * 0.5f + bombTimer * 0.25f) - graph.calculateTravelTime (pev->maxspeed, pev->origin, path.origin);
+                  const float guardUntil = bots.getTimeBombPlanted () + cr::max (bombTimer - 6.0f, 0.0f);
 
-                  if (timeMidBlowup > game.time ()) {
+                  if (guardUntil > game.time ()) {
                      clearTask (Task::MoveToPosition); // remove any move tasks
 
-                     startTask (Task::Camp, TaskPri::Camp, kInvalidNodeIndex, timeMidBlowup, true); // push camp task on to stack
-                     startTask (Task::MoveToPosition, TaskPri::MoveToPosition, index, timeMidBlowup, true); // push  move command
+                     startTask (Task::Camp, TaskPri::Camp, kInvalidNodeIndex, guardUntil, true); // push camp task on to stack
+                     startTask (Task::MoveToPosition, TaskPri::MoveToPosition, index, guardUntil, true); // push move command
 
                      // decide to duck or not to duck
                      selectCampButtons (index);
@@ -674,7 +673,7 @@ void Bot::updatePickups () {
                      }
                   }
                   else {
-                     pushRadioMessage (Radio::ShesGonnaBlow); // issue an additional radio message
+                     pushRadioMessage (Radio::ShesGonnaBlow); // only warn inside the <= 6s escape window
                   }
                }
             }
@@ -724,26 +723,27 @@ void Bot::updatePickups () {
                if (rg.chance (70)) {
                   pushChatterMessage (Chatter::FoundC4Plant);
                }
-               allowPickup = !isBombDefusing (origin) || m_hasProgressBar;
+               const bool canStartDefuse = m_hasProgressBar || getBombTimeleft () >= (m_hasDefuser ? 5.5f : 10.5f);
+               allowPickup = canStartDefuse && (!isBombDefusing (origin) || m_hasProgressBar);
 
-               if (!m_defendedBomb && !allowPickup) {
+               if (!m_defendedBomb && !allowPickup && canStartDefuse) {
                   m_defendedBomb = true;
 
                   const int index = findDefendNode (origin);
-                  const auto &path = graph[index];
+                  const float guardUntil = bots.getTimeBombPlanted () + cr::max (mp_c4timer.float_ () - 6.0f, 0.0f);
 
-                  const float timeToExplode = bots.getTimeBombPlanted () + mp_c4timer.float_ () - graph.calculateTravelTime (pev->maxspeed, pev->origin, path.origin);
+                  if (guardUntil > game.time ()) {
+                     clearTask (Task::MoveToPosition); // remove any move tasks
 
-                  clearTask (Task::MoveToPosition); // remove any move tasks
+                     startTask (Task::Camp, TaskPri::Camp, kInvalidNodeIndex, guardUntil, true); // push camp task on to stack
+                     startTask (Task::MoveToPosition, TaskPri::MoveToPosition, index, guardUntil, true); // push move command
 
-                  startTask (Task::Camp, TaskPri::Camp, kInvalidNodeIndex, timeToExplode, true); // push camp task on to stack
-                  startTask (Task::MoveToPosition, TaskPri::MoveToPosition, index, timeToExplode, true); // push move command
+                     // decide to duck or not to duck
+                     selectCampButtons (index);
 
-                  // decide to duck or not to duck
-                  selectCampButtons (index);
-
-                  if (rg.chance (85)) {
-                     pushChatterMessage (Chatter::DefendingBombsite);
+                     if (rg.chance (85)) {
+                        pushChatterMessage (Chatter::DefendingBombsite);
+                     }
                   }
                }
 
@@ -1676,8 +1676,11 @@ void Bot::updateEmotions () {
 void Bot::overrideConditions () {
    const auto tid = getCurrentTaskId ();
 
-   // check if we need to escape from bomb
-   if (game.mapIs (MapFlags::Demolition) && bots.isBombPlanted () && m_isAlive && tid != Task::EscapeFromBomb && tid != Task::Camp && isOutOfBombTimer ()) {
+   // check if we need to escape from bomb (both CT and TR escape only when <= 6s remain)
+   if (game.mapIs (MapFlags::Demolition) && bots.isBombPlanted () && m_isAlive && tid != Task::EscapeFromBomb && isOutOfBombTimer ()) {
+      if (tid != Task::Camp) {
+         clearTask (Task::Camp);
+      }
       completeTask (); // complete current task
 
       // then start escape from bomb immediate
@@ -2053,7 +2056,7 @@ void Bot::filterTasks () {
       }
 
       // if half of the round is over, allow hunting
-      if (getCurrentTaskId () != Task::EscapeFromBomb && game.isNullEntity (m_enemy) && !m_isVIP && bots.getRoundMidTime () < game.time () && !m_hasHostage && !m_isUsingGrenade && m_currentNodeIndex != graph.getNearest (m_lastEnemyOrigin) && m_personality != Personality::Careful && !cv_ignore_enemies.bool_ ()) {
+      if (getCurrentTaskId () != Task::EscapeFromBomb && !(bots.isBombPlanted () && m_team == Team::Terrorist) && game.isNullEntity (m_enemy) && !m_isVIP && bots.getRoundMidTime () < game.time () && !m_hasHostage && !m_isUsingGrenade && m_currentNodeIndex != graph.getNearest (m_lastEnemyOrigin) && m_personality != Personality::Careful && !cv_ignore_enemies.bool_ ()) {
          float desireLevel = 4096.0f - ((1.0f - tempAgression) * m_lastEnemyOrigin.distance (pev->origin));
 
          desireLevel = (100.0f * desireLevel) / 4096.0f;
@@ -2512,7 +2515,7 @@ void Bot::checkRadioQueue () {
       break;
 
    case Radio::ShesGonnaBlow:
-      if (game.isNullEntity (m_enemy) && distanceSq < cr::sqrf (2048.0f) && bots.isBombPlanted () && m_team == Team::Terrorist) {
+      if (game.isNullEntity (m_enemy) && distanceSq < cr::sqrf (2048.0f) && bots.isBombPlanted () && m_team == Team::Terrorist && isOutOfBombTimer ()) {
          pushRadioMessage (Radio::RogerThat);
 
          if (getCurrentTaskId () == Task::Camp) {
@@ -2844,7 +2847,7 @@ void Bot::frame () {
       const Vector &bombPosition = graph.getBombOrigin ();
       const auto tid = getCurrentTaskId ();
 
-      if (!bombPosition.empty () && !m_hasProgressBar && tid != Task::EscapeFromBomb && tid != Task::DefuseBomb && !isOutOfBombTimer () && pev->origin.distanceSq (bombPosition) < cr::sqrf (1540.0f) && !isBombDefusing (bombPosition)) {
+      if (!bombPosition.empty () && !m_hasProgressBar && tid != Task::EscapeFromBomb && tid != Task::DefuseBomb && tid != Task::Attack && !isOutOfBombTimer () && getBombTimeleft () >= (m_hasDefuser ? 5.5f : 10.5f) && pev->origin.distanceSq (bombPosition) < cr::sqrf (1540.0f) && !isBombDefusing (bombPosition)) {
          m_itemIgnore = nullptr;
          m_itemCheckTime = game.time ();
 
@@ -3814,15 +3817,20 @@ bool Bot::isOutOfBombTimer () {
       return false;
    }
 
-   if (m_currentNodeIndex == kInvalidNodeIndex || m_hasProgressBar || getCurrentTaskId () == Task::EscapeFromBomb) {
-      return false; // if CT bot already start defusing, or already escaping, return false
+   if (m_currentNodeIndex == kInvalidNodeIndex || getCurrentTaskId () == Task::EscapeFromBomb) {
+      return false;
    }
 
-   // calculate left time
+   // if a CT is already defusing, let defuseBomb_ () check if it finishes in time
+   if (m_team == Team::CT && m_hasProgressBar) {
+      return false;
+   }
+
+   // unified escape window: both CT and TR only escape when <= 6 seconds remain
+   constexpr float kBombEscapeTime = 6.0f;
    const float timeLeft = getBombTimeleft ();
 
-   // if time left greater than 13, no need to do other checks
-   if (timeLeft > 13.0f) {
+   if (timeLeft > kBombEscapeTime) {
       return false;
    }
    const auto &bombOrigin = graph.getBombOrigin ();
@@ -3830,33 +3838,7 @@ bool Bot::isOutOfBombTimer () {
    if (bombOrigin.empty ()) {
       return false;
    }
-
-   // for terrorist, if timer is lower than 13 seconds and near the bomb, escape
-   if (m_team == Team::Terrorist) {
-      return timeLeft < 13.0f && bombOrigin.distanceSq (pev->origin) < cr::sqrf (964.0f);
-   }
-   bool hasTeammatesWithDefuserKit = false;
-
-   // check if our teammates has defusal kit
-   for (const auto &bot : bots) {
-      if (bot.get () != this && bot->m_isAlive && bot->m_team == Team::CT && bot->m_hasDefuser && bombOrigin.distanceSq (bot->pev->origin) < cr::sqrf (512.0f)) {
-         hasTeammatesWithDefuserKit = true;
-         break;
-      }
-   }
-
-   // add reach time to left time
-   const float reachTime = graph.calculateTravelTime (pev->maxspeed, pev->origin, bombOrigin);
-
-   // under 6s no non-kit CT can finish; also escape if travel + defuse exceeds remaining time
-   if (!m_hasDefuser && (timeLeft < 6.0f || (!hasTeammatesWithDefuserKit && timeLeft < reachTime + 10.0f))) {
-      return true;
-   }
-
-   if (m_hasDefuser && timeLeft < reachTime + 5.0f) {
-      return true;
-   }
-   return false;
+   return true;
 }
 
 void Bot::updateHearing () {

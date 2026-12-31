@@ -571,7 +571,7 @@ Vector Bot::getEnemyBodyOffset () {
    auto idealSpot = m_enemyOrigin;
 
    if (m_difficulty > Difficulty::Noob && m_difficulty < Difficulty::Expert && isEnemyInSight (idealSpot)) {
-      spot = idealSpot + ((spot - idealSpot) * 0.01f); // gradually adjust the aiming direction
+      spot = idealSpot + ((spot - idealSpot) * 0.35f); // smoother blend instead of snapping 99% to idealSpot
    }
    spot += compensation;
 
@@ -580,9 +580,30 @@ Vector Bot::getEnemyBodyOffset () {
    }
    m_lastEnemyOrigin = spot;
 
-   // add some error to unskilled bots
-   if (m_difficulty < Difficulty::Normal) {
-      spot += getBodyOffsetError (distance);
+   // subtle human tracking drift across difficulties for firearms (keeps knife/whose_your_daddy crisp)
+   if (!usesKnife () && !hasWhoseYourDaddy ()) {
+      float errorScale = 0.0f;
+
+      if (m_difficulty < Difficulty::Normal) {
+         errorScale = 1.0f;
+      }
+      else if (m_difficulty == Difficulty::Normal) {
+         errorScale = 0.35f;
+      }
+      else if (m_difficulty == Difficulty::Hard) {
+         errorScale = 0.18f;
+      }
+      else if (m_difficulty == Difficulty::Expert) {
+         errorScale = 0.08f;
+      }
+
+      if (!usesSniper () && pev->velocity.lengthSq2d () > cr::sqrf (120.0f)) {
+         errorScale *= 1.25f;
+      }
+
+      if (errorScale > 0.0f) {
+         spot += getBodyOffsetError (distance) * errorScale;
+      }
    }
    return spot;
 }
@@ -1299,11 +1320,18 @@ void Bot::attackMovement () {
          m_combatStrafeDir = (m_combatStrafeDir == Dodge::Left ? Dodge::Right : Dodge::Left);
       };
 
-      auto strafeUpdateTime = [] () {
-         return game.time () + rg.get (1.0f, 1.5f);
+      // shorter, human-like A/D counter-strafe rhythm depending on weapon class
+      auto strafeUpdateTime = [&] () {
+         if (usesKnife ()) {
+            return game.time () + rg.get (0.55f, 0.95f);
+         }
+         else if (usesRifle () || usesHeavy ()) {
+            return game.time () + rg.get (0.32f, 0.65f);
+         }
+         return game.time () + rg.get (0.40f, 0.80f);
       };
 
-      // to start strafing, we have to first figure out if the target is on the left side or right side
+      // to start strafing, figure out if the target is on the left side or right side and weave naturally
       if (m_strafeSetTime < game.time ()) {
          const auto &dirToPoint = (pev->origin - m_enemy->v.origin).normalize2d_apx ();
          const auto &rightSide = m_enemy->v.v_angle.right ().normalize2d_apx ();
@@ -1315,7 +1343,7 @@ void Bot::attackMovement () {
             m_combatStrafeDir = Dodge::Left;
          }
 
-         if (rg.chance (30)) {
+         if (rg.chance (55)) {
             swapStrafeCombatDir ();
          }
          m_strafeSetTime = strafeUpdateTime ();
@@ -1355,12 +1383,31 @@ void Bot::attackMovement () {
          }
       }
 
-      // we're setting strafe speed regardless of move angles, so not resetting forward move here cause bots to behave strange
+      // subtle forward/back diagonal spacing for firearms instead of sliding strictly sideways
       if (!usesKnife ()) {
-         m_moveSpeed = 0.0f;
+         if (!isDucking () && !isInNarrowPlace () && !m_isReloading) {
+            if (distance < 220.0f) {
+               m_moveSpeed = -pev->maxspeed * 0.45f;
+            }
+            else if (distance > 520.0f && approach >= 50) {
+               m_moveSpeed = pev->maxspeed * 0.35f;
+            }
+            else {
+               m_moveSpeed = 0.0f;
+            }
+         }
+         else {
+            m_moveSpeed = 0.0f;
+         }
+
+         // brief counter-strafe deceleration while firing rifle/heavy bursts beyond close spray range
+         if (!m_isReloading && (usesRifle () || usesHeavy ()) && distance > kSprayDistance && (m_oldButtons & IN_ATTACK) && m_firePause <= game.time ()) {
+            m_strafeSpeed *= 0.25f;
+         }
       }
 
-      if (m_difficulty >= Difficulty::Normal && (m_jumpTime + 5.0f < game.time () && isOnFloor () && rg.get (0, 1000) < (m_isReloading ? 8 : 2) && pev->velocity.length2d () > 150.0f) && !usesSniper ()) {
+      // keep combat jumps occasional and realistic
+      if (m_difficulty >= Difficulty::Normal && m_jumpTime + 7.5f < game.time () && isOnFloor () && rg.get (0, 1000) < (m_isReloading ? 4 : 1) && pev->velocity.length2d () > 150.0f && !usesSniper () && !(usesRifle () && distance > kSprayDistance)) {
          pev->button |= IN_JUMP;
       }
    }
@@ -1383,11 +1430,11 @@ void Bot::attackMovement () {
 
    if (m_difficulty >= Difficulty::Normal && isOnFloor () && m_duckTime < game.time ()) {
       if (distance < 768.0f) {
-         if (rg.get (0, 1000) < rg.get (5, 10) && pev->velocity.length2d () > 150.0f && isInViewCone (m_enemy->v.origin)) {
+         if (m_jumpTime + 7.5f < game.time () && !usesSniper () && !usesRifle () && rg.get (0, 1000) < 2 && pev->velocity.length2d () > 150.0f && isInViewCone (m_enemy->v.origin)) {
             pev->button |= IN_JUMP;
          }
       }
-      else {
+      else if (m_fightStyle == Fight::Stay && (usesSniper () || hasPrimaryWeapon ())) {
          m_duckTime = game.time () + m_frameInterval * 2.0f;
       }
    }
@@ -1397,7 +1444,7 @@ void Bot::attackMovement () {
       m_duckTime = game.time () - 1.0f;
    }
 
-   if (!isInWater () && !isOnLadder () && (m_moveSpeed > 0.0f || m_strafeSpeed >= 0.0f)) {
+   if (!isInWater () && !isOnLadder () && (cr::abs (m_moveSpeed) > 0.0f || cr::abs (m_strafeSpeed) > 0.0f)) {
       Vector right, forward;
       pev->v_angle.angleVectors (&forward, &right, nullptr);
 

@@ -56,6 +56,17 @@ void Bot::normal_ () {
       getTask ()->data = kInvalidNodeIndex;
    }
 
+   // keep terrorists near the planted bomb guarding it until the <= 6s escape window
+   if (game.mapIs (MapFlags::Demolition) && bots.isBombPlanted () && m_team == Team::Terrorist && !isOutOfBombTimer ()) {
+      const auto &bombOrigin = graph.getBombOrigin ();
+      const int curGoal = getTask ()->data;
+
+      if (!bombOrigin.empty () && curGoal != kInvalidNodeIndex && graph.exists (curGoal) && graph[curGoal].origin.distanceSq (bombOrigin) > cr::sqrf (900.0f)) {
+         clearSearchNodes ();
+         getTask ()->data = kInvalidNodeIndex;
+      }
+   }
+
    // reached the destination (goal) node?
    if (updateNavigation ()) {
       // if we're reached the goal, and there is not enemies, notify the team
@@ -65,6 +76,18 @@ void Bot::normal_ () {
 
       completeTask ();
       m_prevGoalIndex = kInvalidNodeIndex;
+
+      // if terrorist arrived at a bombsite defend spot while C4 is ticking (> 6s left), hold guard
+      if (game.mapIs (MapFlags::Demolition) && bots.isBombPlanted () && m_team == Team::Terrorist && !isOutOfBombTimer () && !graph.getBombOrigin ().empty () && graph.exists (m_currentNodeIndex) && graph[m_currentNodeIndex].origin.distanceSq (graph.getBombOrigin ()) <= cr::sqrf (1024.0f)) {
+         const float guardUntil = bots.getTimeBombPlanted () + cr::max (mp_c4timer.float_ () - 6.0f, 0.0f);
+
+         if (guardUntil > game.time ()) {
+            m_defendedBomb = true;
+            startTask (Task::Camp, TaskPri::Camp, kInvalidNodeIndex, guardUntil, true);
+            selectCampButtons (m_currentNodeIndex);
+            return;
+         }
+      }
 
       // spray logo sometimes if allowed to do so
       if (!(m_states & (Sense::SeeingEnemy | Sense::SuspectEnemy)) && m_seeEnemyTime + 5.0f < game.time () && !m_reloadState && m_timeLogoSpray < game.time () && cv_spraypaints.bool_ () && rg.chance (50) && m_moveSpeed > getShiftSpeed () && game.isNullEntity (m_pickupItem)) {
@@ -569,7 +592,10 @@ void Bot::blind_ () {
 }
 
 void Bot::camp_ () {
-   if (!cv_camping_allowed.bool_ () || m_isCreature || isJasonMode ()) {
+   // never cancel bomb defense camping because of yb_camping_allowed "0"
+   const bool guardingPlantedBomb = (game.mapIs (MapFlags::Demolition) && bots.isBombPlanted () && !isOutOfBombTimer () && (m_team == Team::Terrorist || (m_team == Team::CT && isBombDefusing (graph.getBombOrigin ()))));
+
+   if ((!cv_camping_allowed.bool_ () && !guardingPlantedBomb) || m_isCreature || isJasonMode ()) {
       completeTask ();
       return;
    }
@@ -596,15 +622,20 @@ void Bot::camp_ () {
 
    findValidNode ();
 
-   // random camp dir, or prediction
+   // random camp dir, or prediction (fixed null check and keep crosshair at head height)
    auto useRandomCampDirOrPredictEnemy = [&] () {
-      if (game.isNullEntity (m_lastEnemy) || !m_lastEnemyOrigin.empty ()) {
+      if (!game.isNullEntity (m_lastEnemy) && !m_lastEnemyOrigin.empty ()) {
          auto pathLength = 0;
          auto lastEnemyNearestIndex = findAimingNode (m_lastEnemyOrigin, pathLength);
 
          if (pathLength > 1 && graph.exists (lastEnemyNearestIndex)) {
-            m_lookAtSafe = graph[lastEnemyNearestIndex].origin;
+            m_lookAtSafe = graph[lastEnemyNearestIndex].origin + pev->view_ofs;
+            return;
          }
+      }
+
+      if (guardingPlantedBomb && !graph.getBombOrigin ().empty () && rg.chance (60)) {
+         m_lookAtSafe = graph.getBombOrigin () + pev->view_ofs;
       }
       else {
          m_lookAtSafe = graph[getRandomCampDir ()].origin + pev->view_ofs;
@@ -612,7 +643,7 @@ void Bot::camp_ () {
    };
 
    if (m_nextCampDirTime < game.time ()) {
-      m_nextCampDirTime = game.time () + rg.get (2.0f, 5.0f);
+      m_nextCampDirTime = game.time () + (guardingPlantedBomb ? rg.get (3.5f, 6.5f) : rg.get (2.5f, 5.5f));
 
       if (m_pathFlags & NodeFlag::Camp) {
          Vector dest;
@@ -816,27 +847,35 @@ void Bot::plantBomb_ () {
    // done with planting
    else {
       completeTask ();
+      m_defendedBomb = true;
 
       // tell teammates to move over here...
       if (numFriendsNear (pev->origin, 1200.0f) != 0) {
          pushRadioMessage (Radio::NeedBackup);
       }
-      const auto index = findDefendNode (pev->origin);
-      const auto guardTime = mp_c4timer.float_ () * 0.5f + mp_c4timer.float_ () * 0.25f;
+      const float timeLeft = bots.isBombPlanted () ? getBombTimeleft () : mp_c4timer.float_ ();
+      const float guardTime = cr::max (timeLeft - 6.0f, 0.0f);
 
-      // push camp task on to stack
-      startTask (Task::Camp, TaskPri::Camp, kInvalidNodeIndex, game.time () + guardTime, true);
+      if (guardTime > 0.0f) {
+         const auto index = findDefendNode (pev->origin);
 
-      // push move command
-      startTask (Task::MoveToPosition, TaskPri::MoveToPosition, index, game.time () + guardTime, true);
+         // push camp task on to stack until the <= 6s escape window
+         startTask (Task::Camp, TaskPri::Camp, kInvalidNodeIndex, game.time () + guardTime, true);
 
-      // decide to duck or not to duck
-      selectCampButtons (index);
+         // push move command
+         startTask (Task::MoveToPosition, TaskPri::MoveToPosition, index, game.time () + guardTime, true);
+
+         // decide to duck or not to duck
+         selectCampButtons (index);
+      }
+      else {
+         startTask (Task::EscapeFromBomb, TaskPri::EscapeFromBomb, kInvalidNodeIndex, 0.0f, true);
+      }
    }
 }
 
 void Bot::defuseBomb_ () {
-   const float fullDefuseTime = m_hasDefuser ? 6.0f : 11.0f;
+   const float fullDefuseTime = m_hasDefuser ? 5.5f : 10.5f;
    const float timeToBlowUp = getBombTimeleft ();
 
    float defuseRemainingTime = fullDefuseTime;
@@ -888,7 +927,7 @@ void Bot::defuseBomb_ () {
    }
    else if (defuseRemainingTime > timeToBlowUp) {
       defuseError = true;
-      outOfTime = true;
+      outOfTime = (timeToBlowUp <= 6.0f);
    }
    else if (m_states & Sense::SeeingEnemy) {
       const int friends = numFriendsNear (pev->origin, 768.0f);
@@ -1388,8 +1427,17 @@ void Bot::escapeFromBomb_ () {
       pev->button |= IN_ATTACK2;
    }
 
-   // switch to knife to sprint away whenever not actively seeing an enemy
-   if (!usesKnife () && game.isNullEntity (m_enemy) && !(m_states & Sense::SeeingEnemy)) {
+   // fight back with firearm if an enemy is in sight while escaping; otherwise pull knife to sprint faster
+   const bool seeingEnemyNow = (m_states & Sense::SeeingEnemy) && !game.isNullEntity (m_enemy);
+
+   if (seeingEnemyNow) {
+      m_aimFlags |= AimFlags::Enemy;
+
+      if (!isJasonMode () && usesKnife () && hasAnyWeapons () && !m_isUsingGrenade) {
+         selectBestWeapon ();
+      }
+   }
+   else if (!usesKnife () && !m_isUsingGrenade) {
       selectWeaponById (Weapon::Knife);
    }
 
@@ -1651,6 +1699,14 @@ void Bot::pickupItem_ () {
 
             completeTask ();
             startTask (Task::EscapeFromBomb, TaskPri::EscapeFromBomb, kInvalidNodeIndex, 0.0f, true);
+            break;
+         }
+
+         if (!m_hasProgressBar && getBombTimeleft () < (m_hasDefuser ? 5.5f : 10.5f)) {
+            m_pickupItem = nullptr;
+            m_pickupType = Pickup::None;
+
+            completeTask ();
             break;
          }
          pushChatterMessage (Chatter::DefusingBomb);
