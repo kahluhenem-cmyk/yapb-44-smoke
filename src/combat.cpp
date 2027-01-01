@@ -241,7 +241,7 @@ bool Bot::seesEnemy (edict_t *player) {
    }
    bool ignoreFieldOfView = false;
    const float closeDistSq = player->v.origin.distanceSq (pev->origin);
-   const bool pointBlank = closeDistSq <= cr::sqrf (isJasonMode () ? 128.0f : 80.0f);
+   const bool pointBlank = isJasonMode () && closeDistSq <= cr::sqrf (128.0f);
 
    if (pointBlank || (hasWhoseYourDaddy () && util.isPlayer (pev->dmg_inflictor) && game.getTeam (pev->dmg_inflictor) != m_team)) {
       ignoreFieldOfView = true;
@@ -399,17 +399,23 @@ bool Bot::lookupEnemies () {
          }
          m_targetEntity = nullptr; // stop following when we see an enemy...
 
-         const bool sameRecentEnemy = (newEnemy == m_lastEnemy && m_seeEnemyTime + 1.5f > game.time ());
          const bool knifePointBlank = isKnifeMode () && newEnemy->v.origin.distanceSq (pev->origin) <= cr::sqrf (128.0f);
 
-         if (sameRecentEnemy || knifePointBlank) {
+         if (knifePointBlank) {
             m_enemySurpriseTime = 0.0f;
          }
          else if (hasWhoseYourDaddy ()) {
             m_enemySurpriseTime = game.time () + m_actualReactionTime * 0.5f;
+            m_shootAtDeadTime = 0.0f;
          }
          else {
-            m_enemySurpriseTime = game.time () + m_actualReactionTime;
+            // always enforce the real reaction time configured in difficulty.cfg (never skipped by zeroed m_actualReactionTime or camp halving)
+            const auto tweak = conf.getDifficultyTweaks (m_difficulty);
+            const float cfgReaction = rg.get (tweak->reaction[0], tweak->reaction[1]);
+            const float reactionDelay = cr::max (m_actualReactionTime, cfgReaction);
+
+            m_enemySurpriseTime = game.time () + reactionDelay;
+            m_shootAtDeadTime = 0.0f;
          }
 
          // zero out reaction time
@@ -1062,6 +1068,11 @@ void Bot::fireWeapons () {
    if (m_isUsingGrenade) {
       return;
    }
+
+   // hard reaction-time gate: camera can turn and aim fast, but bot NEVER fires before CFG reaction time expires
+   if (!game.isNullEntity (m_enemy) && m_enemySurpriseTime > game.time () && !(isKnifeMode () && m_enemy->v.origin.distanceSq2d (pev->origin) < cr::sqrf (96.0f))) {
+      return;
+   }
    const float distance = m_lookAt.distance (getEyesPos ()); // how far away is the enemy?
 
    // or if friend in line of fire, stop this too but do not update shoot time
@@ -1180,17 +1191,20 @@ void Bot::focusEnemy () {
       return;
    }
 
-   // aim for the head and/or body
+   // aim for the head and/or body right away so camera turns and tracks fast
    m_lookAt = getEnemyBodyOffset ();
 
-   const float distanceSq = m_lookAt.distanceSq2d (getEyesPos ()); // how far away is the enemy scum?
    const float bodyDistSq = m_enemy->v.origin.distanceSq2d (pev->origin);
-   const float minDistSq = cr::min (distanceSq, bodyDistSq);
 
-   // never freeze in surprise delay when already glued face-to-face in knife mode
-   if (m_enemySurpriseTime > game.time () && !(isKnifeMode () && minDistSq < cr::sqrf (96.0f))) {
+   // strictly obey CFG reaction time (m_enemySurpriseTime) before allowing any shot
+   // (only bypass when glued face-to-face in knife/Jason mode so knife duels never freeze)
+   if (m_enemySurpriseTime > game.time () && !(isKnifeMode () && bodyDistSq < cr::sqrf (96.0f))) {
+      m_wantsToFire = false;
       return;
    }
+
+   const float distanceSq = m_lookAt.distanceSq2d (getEyesPos ()); // how far away is the enemy scum?
+   const float minDistSq = cr::min (distanceSq, bodyDistSq);
 
    if (minDistSq < cr::sqrf (128.0f) && !usesSniper ()) {
       if (isKnifeMode () || usesKnife ()) {
@@ -1268,7 +1282,7 @@ void Bot::attackMovement () {
    }
 
    auto approach = 0;
-   const auto distance = m_lookAt.distance (getEyesPos ()); // how far away is the enemy scum?
+   const auto distance = m_enemy->v.origin.distance (getEyesPos ()); // how far away is the enemy scum?
 
    if (usesKnife ()) {
       approach = 100;
@@ -1494,7 +1508,7 @@ void Bot::attackMovement () {
          }
 
          // visible mid-duel crouch-tap/spray (fixed trigger: m_wantsToFire is set after executeTasks, so check live engagement)
-         const bool engagedFire = (m_states & Sense::SeeingEnemy) && ((m_oldButtons & IN_ATTACK) || m_shootTime + 0.35f > game.time () || isInViewCone (m_enemy->v.origin));
+         const bool engagedFire = (m_states & Sense::SeeingEnemy) && m_enemySurpriseTime <= game.time () && ((m_oldButtons & IN_ATTACK) || m_shootTime + 0.35f > game.time () || isInViewCone (m_enemy->v.origin));
 
          if (cv_human_aim.bool_ () && !m_isReloading && !usesSniper () && isOnFloor () && !isInNarrowPlace () && distance > 160.0f && distance < 1000.0f && engagedFire) {
             if (cstate.crouchUntil > game.time ()) {

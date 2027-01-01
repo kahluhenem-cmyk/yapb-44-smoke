@@ -131,8 +131,8 @@ void Bot::setAimDirection () {
    else if (flags & AimFlags::LastEnemy) {
       m_lookAt = m_lastEnemyOrigin;
 
-      // did bot just see enemy and is quite aggressive? (skip blind-firing while escaping C4)
-      if (getCurrentTaskId () != Task::EscapeFromBomb && m_seeEnemyTime + 2.0f - m_actualReactionTime + m_baseAgressionLevel > game.time ()) {
+      // did bot just see enemy and is quite aggressive? (skip blind-firing while escaping C4 or during reaction delay)
+      if (getCurrentTaskId () != Task::EscapeFromBomb && m_enemySurpriseTime <= game.time () && m_seeEnemyTime + 2.0f - m_actualReactionTime + m_baseAgressionLevel > game.time ()) {
 
          // feel free to fire if shootable
          if (!usesSniper () && lastEnemyShootable ()) {
@@ -520,32 +520,14 @@ void Bot::updateLookAngles () {
       return;
    }
 
-   // competitive spray / recoil pull-down compensation during active gunfire
-   if ((m_aimFlags & AimFlags::Enemy) && !usesKnife () && !usesSniper () && !m_isUsingGrenade && ((m_oldButtons & IN_ATTACK) || m_shootTime + 0.15f > game.time ())) {
-      float recoilComp = 0.0f;
-
-      if (m_difficulty == Difficulty::Normal) {
-         recoilComp = 0.30f;
-      }
-      else if (m_difficulty == Difficulty::Hard) {
-         recoilComp = 0.55f;
-      }
-      else if (m_difficulty >= Difficulty::Expert) {
-         recoilComp = hasWhoseYourDaddy () ? 0.90f : 0.78f;
-      }
-
-      if (recoilComp > 0.0f) {
-         direction.x = cr::clamp (direction.x - pev->punchangle.x * recoilComp, -89.0f, 89.0f);
-         direction.y = cr::wrapAngle (direction.y - pev->punchangle.y * recoilComp);
-      }
-   }
    direction.clampAngles ();
 
+   // camera turns and aims fast like a human player; firing is strictly gated by CFG reaction time (m_enemySurpriseTime)
    const bool isCombatAim = ((m_aimFlags & (AimFlags::Enemy | AimFlags::LastEnemy | AimFlags::Grenade)) != 0) || m_wantsToFire;
    const bool isHoldingPixel = !isCombatAim && ((m_aimFlags & AimFlags::Camp) != 0);
    const bool isWydCombat = (m_difficulty == Difficulty::Expert) && ((m_aimFlags & AimFlags::Enemy) != 0) && (m_wantsToFire || usesSniper ()) && hasWhoseYourDaddy ();
 
-   // smooth natural sweeps while navigating; fast competitive mouse flicks strictly in combat
+   // smooth natural sweeps while navigating; fast human camera flicks in combat (without bypassing shooting reaction time)
    float yawStiffness = 155.0f;
    float yawZeta = 1.00f;
    float yawMaxAccel = 2800.0f;
@@ -577,10 +559,10 @@ void Bot::updateLookAngles () {
          yawMaxVel = 880.0f;
       }
       else {
-         yawStiffness = 260.0f;
-         yawZeta = 0.86f;
-         yawMaxAccel = 4800.0f;
-         yawMaxVel = 600.0f;
+         yawStiffness = 280.0f;
+         yawZeta = 0.84f;
+         yawMaxAccel = 5200.0f;
+         yawMaxVel = 640.0f;
       }
    }
    else if (isHoldingPixel) {
@@ -590,7 +572,7 @@ void Bot::updateLookAngles () {
       yawMaxVel = 300.0f;
    }
    else {
-      // calm, fluid human mouse pan during exploration and corner slicing (no robotic head-whipping)
+      // calm, fluid human mouse pan during exploration and corner slicing
       const float navScale = 0.84f + 0.05f * cr::clamp (static_cast <float> (m_difficulty), 0.0f, 4.0f);
       yawStiffness = 155.0f * navScale;
       yawZeta = 1.00f;
